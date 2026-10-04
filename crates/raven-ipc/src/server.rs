@@ -109,10 +109,11 @@ mod imp {
                 self.queued.push_back((client, topic.to_string(), line));
                 return true;
             }
-            let ok = self
-                .conns
-                .get_mut(&target)
-                .map(|c| c.stream.write_all(line.as_bytes()).is_ok());
+            let ok = self.conns.get_mut(&target).map(|c| {
+                c.stream
+                    .write_all(format!("{line}\n").as_bytes())
+                    .is_ok()
+            });
             if ok == Some(true) {
                 self.pending = Some((target, client));
                 true
@@ -125,6 +126,19 @@ mod imp {
     }
 
     type Router<D> = Rc<RefCell<Box<dyn FnMut(&mut D, ConnId, &str) -> Route + 'static>>>;
+
+    /// Cloneable handle for the host itself: relays lines to topic daemons
+    /// without a client connection (fire-and-forget, replies are dropped).
+    #[derive(Clone)]
+    pub struct IpcHandle {
+        inner: Rc<RefCell<Inner>>,
+    }
+
+    impl IpcHandle {
+        pub fn topic(&self, topic: &str, line: String) {
+            self.inner.borrow_mut().forward(0, topic, line);
+        }
+    }
 
     /// Bind the socket path, removing a stale socket if present.
     pub fn bind(path: &Path) -> Result<IpcListener, IpcError> {
@@ -145,7 +159,7 @@ mod imp {
         handle: &LoopHandle<'static, D>,
         listener: IpcListener,
         router: impl FnMut(&mut D, ConnId, &str) -> Route + 'static,
-    ) -> Result<(), IpcError> {
+    ) -> Result<IpcHandle, IpcError> {
         listener.set_nonblocking(true)?;
         let inner: Rc<RefCell<Inner>> = Rc::new(RefCell::new(Inner::new()));
         let router: Router<D> = Rc::new(RefCell::new(Box::new(router)));
@@ -168,7 +182,7 @@ mod imp {
                 },
             )
             .map_err(|e| IpcError::Loop(e.to_string()))?;
-        Ok(())
+        Ok(IpcHandle { inner })
     }
 
     fn add_conn<D: 'static>(
@@ -324,6 +338,14 @@ mod imp {
     /// Opaque placeholder on non-unix platforms.
     pub struct IpcListener;
 
+    /// Placeholder handle on non-unix platforms.
+    #[derive(Clone)]
+    pub struct IpcHandle;
+
+    impl IpcHandle {
+        pub fn topic(&self, _topic: &str, _line: String) {}
+    }
+
     pub fn bind(_path: &Path) -> Result<IpcListener, IpcError> {
         Err(IpcError::Unsupported)
     }
@@ -332,9 +354,9 @@ mod imp {
         _handle: &LoopHandle<'static, D>,
         _listener: IpcListener,
         _router: impl FnMut(&mut D, ConnId, &str) -> Route + 'static,
-    ) -> Result<(), IpcError> {
+    ) -> Result<IpcHandle, IpcError> {
         Err(IpcError::Unsupported)
     }
 }
 
-pub use imp::{attach, bind, IpcListener};
+pub use imp::{attach, bind, IpcHandle, IpcListener};

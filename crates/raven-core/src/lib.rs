@@ -2,3 +2,7 @@
 //!
 //! No wayland, no wgpu, no zbus, no cosmic-text. If a type is needed by two
 //! crates and knows nothing about rendering or protocols, it belongs here.
+
+pub mod anim;
+pub mod color;
+pub mod geometry;

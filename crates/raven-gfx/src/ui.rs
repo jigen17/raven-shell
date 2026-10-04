@@ -1,0 +1,497 @@
+//! Immediate-mode UI pass: a `DrawList` of SDF rounded rects and textured
+//! quads, rendered in batched instanced draws. Top-left pixel coordinates.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use raven_core::color::Color;
+use raven_core::geometry::{PxRect, Rect};
+
+use crate::context::GfxContext;
+
+const SHADER: &str = include_str!("../shaders/ui.wgsl");
+const INSTANCE_ALIGN: u64 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureId(u32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct RectInstance {
+    pub rect: [f32; 4],
+    pub style: [f32; 4],
+    pub fill: [f32; 4],
+    pub stroke: [f32; 4],
+    pub shadow: [f32; 4],
+    pub misc: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct QuadInstance {
+    pub dst: [f32; 4],
+    pub uv: [f32; 4],
+    pub color: [f32; 4],
+    pub flags: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Shadow {
+    pub offset: [f32; 2],
+    pub blur: f32,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DrawCmd {
+    Rect(RectInstance),
+    Quad {
+        tex: TextureId,
+        quad: QuadInstance,
+    },
+    Scissor(Option<PxRect>),
+}
+
+#[derive(Default, Debug)]
+pub struct DrawList {
+    pub cmds: Vec<DrawCmd>,
+}
+
+impl DrawList {
+    pub fn clear(&mut self) {
+        self.cmds.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    pub fn fill_rect(&mut self, r: Rect, color: Color, radius: f32) {
+        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None);
+    }
+
+    pub fn stroke_rect(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
+        self.push_rect(
+            r,
+            Color::TRANSPARENT,
+            radius,
+            width,
+            color,
+            None,
+        );
+    }
+
+    pub fn panel(
+        &mut self,
+        r: Rect,
+        fill: Color,
+        radius: f32,
+        border_width: f32,
+        border_color: Color,
+        shadow: Option<Shadow>,
+    ) {
+        self.push_rect(r, fill, radius, border_width, border_color, shadow);
+    }
+
+    fn push_rect(
+        &mut self,
+        r: Rect,
+        fill: Color,
+        radius: f32,
+        border: f32,
+        stroke: Color,
+        shadow: Option<Shadow>,
+    ) {
+        let (shadow_rgba, misc) = match shadow {
+            Some(s) => {
+                let lin = s.color.to_linear();
+                ([lin[0], lin[1], lin[2], lin[3]], [s.offset[0], s.offset[1], 0.0, 0.0])
+            }
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        self.cmds.push(DrawCmd::Rect(RectInstance {
+            rect: [r.x, r.y, r.w, r.h],
+            style: [radius, border, 1.0, shadow.map(|s| s.blur).unwrap_or(0.0)],
+            fill: fill.to_linear(),
+            stroke: stroke.to_linear(),
+            shadow: shadow_rgba,
+            misc,
+        }));
+    }
+
+    pub fn quad(&mut self, tex: TextureId, dst: Rect, uv: [f32; 4], color: Color) {
+        self.cmds.push(DrawCmd::Quad {
+            tex,
+            quad: QuadInstance {
+                dst: [dst.x, dst.y, dst.w, dst.h],
+                uv,
+                color: color.to_linear(),
+                flags: [0.0, 0.0, 0.0, 0.0],
+            },
+        });
+    }
+
+    pub fn image(&mut self, tex: TextureId, dst: Rect) {
+        self.quad(tex, dst, [0.0, 0.0, 1.0, 1.0], Color::WHITE);
+    }
+
+    pub fn glyph(&mut self, tex: TextureId, dst: Rect, uv: [f32; 4], color: Color) {
+        self.cmds.push(DrawCmd::Quad {
+            tex,
+            quad: QuadInstance {
+                dst: [dst.x, dst.y, dst.w, dst.h],
+                uv,
+                color: color.to_linear(),
+                flags: [1.0, 0.0, 0.0, 0.0],
+            },
+        });
+    }
+
+    pub fn set_scissor(&mut self, area: Option<PxRect>) {
+        self.cmds.push(DrawCmd::Scissor(area));
+    }
+}
+
+pub struct UiRenderer {
+    ctx: Arc<GfxContext>,
+    rect_pipeline: wgpu::RenderPipeline,
+    quad_pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    uniform_bind: wgpu::BindGroup,
+    texture_layout: wgpu::BindGroupLayout,
+    textures: HashMap<TextureId, wgpu::BindGroup>,
+    next_tex: u32,
+    instances: wgpu::Buffer,
+    instance_capacity: u64,
+    cursor: u64,
+}
+
+impl UiRenderer {
+    pub fn new(ctx: Arc<GfxContext>, format: wgpu::TextureFormat) -> Self {
+        let target_layout = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui target layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let texture_layout = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui target uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui target bind"),
+            layout: &target_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+
+        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui layout"),
+            bind_group_layouts: &[&target_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
+
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let target_state = |format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        };
+
+        let rect_stride = std::mem::size_of::<RectInstance>() as u64;
+        let rect_pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui rect pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: "vs_rect",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: rect_stride,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_rect",
+                compilation_options: Default::default(),
+                targets: &[target_state(format)],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let quad_stride = std::mem::size_of::<QuadInstance>() as u64;
+        let quad_pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui quad pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: "vs_quad",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: quad_stride,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_quad",
+                compilation_options: Default::default(),
+                targets: &[target_state(format)],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let instance_capacity = 64 * 1024;
+        let instances = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui instances"),
+            size: instance_capacity,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            ctx,
+            rect_pipeline,
+            quad_pipeline,
+            uniform,
+            uniform_bind,
+            texture_layout,
+            textures: HashMap::new(),
+            next_tex: 0,
+            instances,
+            instance_capacity,
+            cursor: 0,
+        }
+    }
+
+    pub fn register_texture(&mut self, view: &wgpu::TextureView) -> TextureId {
+        let id = TextureId(self.next_tex);
+        self.next_tex += 1;
+        let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui texture bind"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.ctx.sampler),
+                },
+            ],
+        });
+        self.textures.insert(id, bind);
+        id
+    }
+
+    pub fn unregister_texture(&mut self, id: TextureId) {
+        self.textures.remove(&id);
+    }
+
+    fn stage(&mut self, bytes: &[u8]) -> u64 {
+        let mut offset = (self.cursor + INSTANCE_ALIGN - 1) / INSTANCE_ALIGN * INSTANCE_ALIGN;
+        if offset + bytes.len() as u64 > self.instance_capacity {
+            self.instance_capacity = ((offset + bytes.len() as u64) * 2).max(64 * 1024);
+            self.instances = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui instances"),
+                size: self.instance_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            offset = 0;
+        }
+        self.ctx
+            .queue
+            .write_buffer(&self.instances, offset, bytes);
+        self.cursor = offset + bytes.len() as u64;
+        offset
+    }
+
+    /// Draw one frame into `target` (clears to transparent first).
+    pub fn render(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        cmds: &[DrawCmd],
+    ) {
+        self.cursor = 0;
+        self.ctx.queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0f32, 0.0]),
+        );
+
+        #[derive(Clone, Copy)]
+        enum Run {
+            Scissor(Option<PxRect>),
+            Rects { offset: u64, count: u32 },
+            Quads { tex: TextureId, offset: u64, count: u32 },
+        }
+
+        let mut runs: Vec<Run> = Vec::new();
+        let mut i = 0;
+        while i < cmds.len() {
+            match &cmds[i] {
+                DrawCmd::Scissor(area) => {
+                    runs.push(Run::Scissor(*area));
+                    i += 1;
+                }
+                DrawCmd::Rect(_) => {
+                    let mut data: Vec<RectInstance> = Vec::new();
+                    while let Some(DrawCmd::Rect(r)) = cmds.get(i) {
+                        data.push(*r);
+                        i += 1;
+                    }
+                    let offset = self.stage(bytemuck::cast_slice(&data));
+                    runs.push(Run::Rects {
+                        offset,
+                        count: data.len() as u32,
+                    });
+                }
+                DrawCmd::Quad { tex, .. } => {
+                    let tex_id = *tex;
+                    let mut data: Vec<QuadInstance> = Vec::new();
+                    loop {
+                        match cmds.get(i) {
+                            Some(DrawCmd::Quad { tex, quad }) if *tex == tex_id => {
+                                data.push(*quad);
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let offset = self.stage(bytemuck::cast_slice(&data));
+                    runs.push(Run::Quads {
+                        tex: tex_id,
+                        offset,
+                        count: data.len() as u32,
+                    });
+                }
+            }
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        let mut scissor_set: Option<Option<PxRect>> = None;
+        for run in &runs {
+            match run {
+                Run::Scissor(area) => {
+                    if scissor_set != Some(*area) {
+                        let (w, h) = size;
+                        let (x, y, sw, sh) = match area {
+                            Some(r) => (
+                                r.x.min(w),
+                                r.y.min(h),
+                                r.w.min(w.saturating_sub(r.x)),
+                                r.h.min(h.saturating_sub(r.y)),
+                            ),
+                            None => (0, 0, w, h),
+                        };
+                        pass.set_scissor_rect(x, y, sw.max(1), sh.max(1));
+                        scissor_set = Some(*area);
+                    }
+                }
+                Run::Rects { offset, count } => {
+                    pass.set_pipeline(&self.rect_pipeline);
+                    pass.set_bind_group(0, &self.uniform_bind, &[]);
+                    pass.set_vertex_buffer(0, self.instances.slice(*offset..));
+                    pass.draw(0..6, 0..*count);
+                }
+                Run::Quads { tex, offset, count } => {
+                    let bind = self
+                        .textures
+                        .get(tex)
+                        .expect("quad references unregistered texture");
+                    pass.set_pipeline(&self.quad_pipeline);
+                    pass.set_bind_group(0, &self.uniform_bind, &[]);
+                    pass.set_bind_group(1, bind, &[]);
+                    pass.set_vertex_buffer(0, self.instances.slice(*offset..));
+                    pass.draw(0..6, 0..*count);
+                }
+            }
+        }
+    }
+}

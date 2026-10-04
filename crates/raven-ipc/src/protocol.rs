@@ -18,10 +18,20 @@ pub enum Command {
     WallStatus,
     /// `wall quit` — stop the wallpaper daemon.
     WallQuit,
+    /// `picker [open|close|toggle]` — the shell's wallpaper picker panel.
+    Picker(PickerAction),
     /// `quit` — stop the shell itself.
     Quit,
     /// Anything else (kept raw so relaying stays lossless).
     Unparsed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerAction {
+    #[default]
+    Toggle,
+    Open,
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +80,12 @@ pub fn parse(line: &str) -> Command {
             Some("quit") => Command::WallQuit,
             _ => Command::Unparsed(line.to_string()),
         },
+        Some("picker") => Command::Picker(match it.next() {
+            None | Some("toggle") => PickerAction::Toggle,
+            Some("open") => PickerAction::Open,
+            Some("close") => PickerAction::Close,
+            Some(_) => return Command::Unparsed(line.to_string()),
+        }),
         Some("quit") => Command::Quit,
         _ => Command::Unparsed(line.to_string()),
     }
@@ -120,5 +136,20 @@ mod tests {
         assert_eq!(parse("quit"), Command::Quit);
         assert_eq!(parse("sub wall"), Command::Subscribe("wall".into()));
         assert_eq!(parse("bogus"), Command::Unparsed("bogus".into()));
+    }
+
+    #[test]
+    fn picker_verbs() {
+        assert_eq!(parse("picker"), Command::Picker(PickerAction::Toggle));
+        assert_eq!(
+            parse("picker toggle"),
+            Command::Picker(PickerAction::Toggle)
+        );
+        assert_eq!(parse("picker open"), Command::Picker(PickerAction::Open));
+        assert_eq!(parse("picker close"), Command::Picker(PickerAction::Close));
+        assert_eq!(
+            parse("picker bogus"),
+            Command::Unparsed("picker bogus".into())
+        );
     }
 }

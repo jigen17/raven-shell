@@ -13,8 +13,8 @@ mod protocol;
 mod server;
 
 pub use client::{attach_client, send};
-pub use protocol::{parse, Command, Response};
-pub use server::{attach, bind, ConnId, IpcListener, Route};
+pub use protocol::{parse, Command, PickerAction, Response};
+pub use server::{attach, bind, ConnId, IpcHandle, IpcListener, Route};
 
 use std::path::PathBuf;
 

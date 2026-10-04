@@ -20,7 +20,7 @@ mod imp {
     /// Send one line, half-close, wait for the reply (5 s timeout).
     pub fn send(path: &Path, line: &str) -> Result<String, IpcError> {
         let mut stream = UnixStream::connect(path)?;
-        stream.write_all(line.as_bytes())?;
+        stream.write_all(format!("{}\n", line.trim_end()).as_bytes())?;
         stream.shutdown(std::net::Shutdown::Write)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut out = String::new();

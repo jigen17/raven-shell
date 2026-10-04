@@ -7,6 +7,10 @@ edition = "2021"
 raven-core = { workspace = true }
 raven-decode = { workspace = true }
 wgpu = { workspace = true }
+bytemuck = { workspace = true }
 raw-window-handle = { workspace = true }
 pollster = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+naga = { version = "22", features = ["wgsl-in"] }

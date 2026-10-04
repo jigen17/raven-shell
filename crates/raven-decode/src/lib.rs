@@ -45,3 +45,21 @@ pub fn decode_path(path: impl AsRef<Path>) -> Result<DecodedImage, DecodeError> 
         height,
     })
 }
+
+/// Decode and downscale so the longest side fits in `max` px — for UI
+/// thumbnails.
+pub fn thumbnail_path(path: impl AsRef<Path>, max: u32) -> Result<DecodedImage, DecodeError> {
+    let path = path.as_ref();
+    let img = image::open(path).map_err(|source| DecodeError::Image {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let thumb = img.thumbnail(max, max);
+    let rgba = thumb.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(DecodedImage {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}

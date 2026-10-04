@@ -1889,6 +1889,8 @@ dependencies = [
 name = "raven-gfx"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "naga",
  "pollster",
  "raven-core",
  "raven-decode",
@@ -1931,10 +1933,20 @@ name = "raven-shell"
 version = "0.1.0"
 dependencies = [
  "calloop",
+ "calloop-wayland-source",
  "env_logger",
  "log",
  "raven-core",
+ "raven-decode",
+ "raven-gfx",
  "raven-ipc",
+ "raven-providers",
+ "raven-services",
+ "raven-ui",
+ "raven-wayland",
+ "smithay-client-toolkit",
+ "wayland-client",
+ "wgpu",
 ]
 
 [[package]]

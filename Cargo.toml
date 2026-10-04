@@ -44,6 +44,7 @@ wgpu = "22.1"
 raw-window-handle = "0.6"
 pollster = "0.4"
 image = "0.25"
+bytemuck = { version = "1", features = ["derive"] }
 
 # common
 thiserror = "1"

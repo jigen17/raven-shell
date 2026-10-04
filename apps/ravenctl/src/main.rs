@@ -3,6 +3,7 @@
 //! Usage:
 //!   ravenctl wall set <path> [mode] [x y]   effect 0..19, origin 0..1 (y up)
 //!   ravenctl wall next | wall status | wall quit
+//!   ravenctl picker [open|close|toggle]
 //!   ravenctl quit
 //!
 //! Paths can't contain spaces (arguments are joined with spaces).
@@ -15,6 +16,7 @@ usage:
   ravenctl wall next                      rotate wallpaper
   ravenctl wall status                    show current wallpaper
   ravenctl wall quit                      stop the wallpaper daemon
+  ravenctl picker [open|close|toggle]     wallpaper picker panel
   ravenctl quit                           stop the shell
 ";
 

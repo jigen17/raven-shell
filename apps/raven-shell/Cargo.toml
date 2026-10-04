@@ -6,6 +6,16 @@ edition = "2021"
 [dependencies]
 raven-core = { workspace = true }
 raven-ipc = { workspace = true }
+raven-wayland = { workspace = true }
+raven-gfx = { workspace = true }
+raven-ui = { workspace = true }
+raven-decode = { workspace = true }
+raven-services = { workspace = true }
+raven-providers = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-client = { workspace = true }
 calloop = { workspace = true }
+calloop-wayland-source = { workspace = true }
+wgpu = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }
