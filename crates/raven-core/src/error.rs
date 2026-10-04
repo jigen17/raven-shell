@@ -1,0 +1,1 @@
+// Shared Error/Result (thiserror).

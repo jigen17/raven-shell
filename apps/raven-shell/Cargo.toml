@@ -1,0 +1,11 @@
+[package]
+name = "raven-shell"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+raven-core = { workspace = true }
+raven-ipc = { workspace = true }
+calloop = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

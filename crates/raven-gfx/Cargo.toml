@@ -1,0 +1,12 @@
+[package]
+name = "raven-gfx"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+raven-core = { workspace = true }
+raven-decode = { workspace = true }
+wgpu = { workspace = true }
+raw-window-handle = { workspace = true }
+pollster = { workspace = true }
+thiserror = { workspace = true }

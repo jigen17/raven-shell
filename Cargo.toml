@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/raven-core",
+    "crates/raven-wayland",
+    "crates/raven-gfx",
+    "crates/raven-ui",
+    "crates/raven-decode",
+    "crates/raven-providers",
+    "crates/raven-services",
+    "crates/raven-config",
+    "crates/raven-ipc",
+    "apps/raven-shell",
+    "apps/raven-wall",
+    "apps/ravenctl",
+]
+
+[workspace.dependencies]
+# internal
+raven-core = { path = "crates/raven-core" }
+raven-wayland = { path = "crates/raven-wayland" }
+raven-gfx = { path = "crates/raven-gfx" }
+raven-ui = { path = "crates/raven-ui" }
+raven-decode = { path = "crates/raven-decode" }
+raven-providers = { path = "crates/raven-providers" }
+raven-services = { path = "crates/raven-services" }
+raven-config = { path = "crates/raven-config" }
+raven-ipc = { path = "crates/raven-ipc" }
+
+# wayland / event loop (calloop version must match sctk's re-export exactly:
+# sctk 0.19 pulls calloop 0.13, so the whole workspace stays on 0.13 too —
+# one calloop in the graph, and sctk's key-repeat LoopHandle matches ours)
+smithay-client-toolkit = "0.19"
+wayland-client = "0.31"
+# client_system = the FFI backend: only it exposes the raw wl_display/wl_proxy
+# pointers wgpu's raw-window-handle path needs. dlopen = load libwayland at
+# runtime instead of linking it (no build-time system dependency).
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen", "rwh_06"] }
+calloop = "0.13"
+calloop-wayland-source = "0.3"
+
+# graphics
+wgpu = "22.1"
+raw-window-handle = "0.6"
+pollster = "0.4"
+image = "0.25"
+
+# common
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "5"
+notify = "6"
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

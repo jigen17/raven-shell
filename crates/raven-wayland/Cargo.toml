@@ -1,0 +1,17 @@
+[package]
+name = "raven-wayland"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+raven-core = { workspace = true }
+raven-gfx = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-client = { workspace = true }
+wayland-backend = { workspace = true }
+calloop = { workspace = true }
+calloop-wayland-source = { workspace = true }
+wgpu = { workspace = true }
+raw-window-handle = { workspace = true }
+pollster = { workspace = true }
+thiserror = { workspace = true }
