@@ -11,6 +11,6 @@ pub mod text;
 pub mod ui;
 
 pub use context::{GfxContext, GfxError};
-pub use image::{upload_rgba, upload_solid};
+pub use image::{upload_rgba, upload_rgba_pair, upload_solid};
 pub use renderer::Renderer;
 pub use ui::{DrawCmd, DrawList, QuadInstance, RectInstance, Shadow, TextureId, UiRenderer};

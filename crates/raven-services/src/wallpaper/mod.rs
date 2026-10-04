@@ -7,7 +7,9 @@
 pub mod config;
 pub mod scheduler;
 
-pub use config::WallpaperConfig;
+pub use config::{
+    AnimationStyle, ResolvedAnimation, WallpaperAnimationType, WallpaperConfig, EFFECT_MAX,
+};
 pub use scheduler::{DayPeriod, IntervalScheduler, TimeBasedScheduler};
 
 use raven_providers::{LocalProvider, WallpaperItem};

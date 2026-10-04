@@ -76,6 +76,9 @@ struct Shell {
     input: InputState,
     pending: Vec<InputEvent>,
     picker: Option<Picker>,
+    /// `picker open` received over IPC — created on the next tick, not in the
+    /// route callback, so the client always gets an instant reply.
+    want_picker: bool,
     last_tick: Instant,
 }
 
@@ -167,6 +170,7 @@ fn run() {
         input: InputState::new(),
         pending: Vec::new(),
         picker: None,
+        want_picker: false,
         last_tick: Instant::now(),
     };
 
@@ -215,10 +219,12 @@ impl Shell {
     fn picker_action(&mut self, action: PickerAction) {
         let visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         match action {
-            PickerAction::Open => self.open_picker(),
+            PickerAction::Open => self.want_picker = true,
             PickerAction::Close => {
-                if let Some(p) = self.picker.as_mut() {
-                    p.request_close();
+                if visible {
+                    if let Some(p) = self.picker.as_mut() {
+                        p.request_close();
+                    }
                 }
             }
             PickerAction::Toggle => {
@@ -227,7 +233,7 @@ impl Shell {
                         p.request_close();
                     }
                 } else {
-                    self.open_picker();
+                    self.want_picker = true;
                 }
             }
         }
@@ -265,6 +271,12 @@ impl Shell {
         let dt = (now - self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
 
+        // Build here, after the IPC route has already replied "ok".
+        if self.want_picker {
+            self.want_picker = false;
+            self.open_picker();
+        }
+
         let visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         if !visible {
             self.pending.clear();
@@ -277,9 +289,15 @@ impl Shell {
             .pointer
             .map(|(x, y)| Point::new(x, y))
             .unwrap_or(Point::ZERO);
+        let had_input = !self.pending.is_empty();
         for ev in self.pending.drain(..) {
             if let Some(e) = to_ui(ev, pointer) {
                 self.ui.event(e);
+            }
+        }
+        if had_input {
+            if let Some(p) = self.picker.as_mut() {
+                p.needs_redraw = true;
             }
         }
 
@@ -311,7 +329,8 @@ impl Shell {
             return;
         };
         p.advance(dt);
-        if p.is_animating() && !p.frame_pending {
+        p.pump_thumbs(6.0);
+        if (p.is_animating() || p.thumbs_pending()) && !p.frame_pending {
             p.frame_pending = true;
             let surface = p.layer.wl_surface().clone();
             p.layer.wl_surface().frame(&self.qh, surface);

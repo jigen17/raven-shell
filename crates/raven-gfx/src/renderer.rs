@@ -2,7 +2,7 @@
 //! one fullscreen triangle, 20 effects driven by the 48-byte uniform block.
 
 use crate::context::{GfxContext, GfxError};
-use crate::image::{upload_rgba, upload_solid};
+use crate::image::{upload_rgba, upload_rgba_pair};
 use raven_decode::DecodedImage;
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,15 +86,20 @@ impl Renderer {
         };
         surface.configure(&ctx.device, &surface_config);
 
-        // Both slots start with the same image.
-        let (view_a, aspect_a) = match initial {
-            Some(img) => upload_rgba(&ctx, img, "wallpaper a")?,
-            None => upload_solid(&ctx, [0, 0, 0, 255]),
+        // Both slots start with the same image: one upload, two views over
+        // the same texture (half the VRAM of two full copies).
+        let (view_a, view_b, aspect_a) = match initial {
+            Some(img) => upload_rgba_pair(&ctx, img, "wallpaper")?,
+            None => {
+                let solid = DecodedImage {
+                    rgba: vec![0, 0, 0, 255],
+                    width: 1,
+                    height: 1,
+                };
+                upload_rgba_pair(&ctx, &solid, "wallpaper")?
+            }
         };
-        let (view_b, aspect_b) = match initial {
-            Some(img) => upload_rgba(&ctx, img, "wallpaper b")?,
-            None => upload_solid(&ctx, [0, 0, 0, 255]),
-        };
+        let aspect_b = aspect_a;
 
         // time, progress, res(2), mode, aspect_a, aspect_b, _pad, cursor(2), _pad2
         let uniform_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -225,18 +230,11 @@ impl Renderer {
         }
     }
 
-    /// Load `img` as the incoming wallpaper and start the transition.
-    /// Decode errors happen *before* this call — on failure nothing changes.
-    pub fn set_wallpaper(
-        &mut self,
-        img: &DecodedImage,
-        mode: Option<u32>,
-        origin: Option<[f32; 2]>,
-    ) -> Result<(), GfxError> {
+    /// Upload `img` into the incoming slot, finalizing any transition in
+    /// progress: whichever side is more visible becomes "current".
+    fn load_incoming(&mut self, img: &DecodedImage) -> Result<(), GfxError> {
         let (view, aspect) = upload_rgba(&self.ctx, img, "wallpaper b")?;
 
-        // Finalize whatever was happening: whichever side is more visible
-        // becomes "current".
         if self.progress > 0.5 {
             std::mem::swap(&mut self.view_a, &mut self.view_b);
             std::mem::swap(&mut self.aspect_a, &mut self.aspect_b);
@@ -251,6 +249,18 @@ impl Renderer {
             &self.view_a,
             &self.view_b,
         );
+        Ok(())
+    }
+
+    /// Load `img` as the incoming wallpaper and start the transition.
+    /// Decode errors happen *before* this call — on failure nothing changes.
+    pub fn set_wallpaper(
+        &mut self,
+        img: &DecodedImage,
+        mode: Option<u32>,
+        origin: Option<[f32; 2]>,
+    ) -> Result<(), GfxError> {
+        self.load_incoming(img)?;
 
         if let Some(m) = mode {
             self.mode = m;
@@ -262,6 +272,15 @@ impl Renderer {
         self.progress = 0.0;
         self.target = 1.0;
         self.last_frame = Instant::now(); // don't count idle time as animation
+        Ok(())
+    }
+
+    /// Load `img` and show it immediately: no transition, no extra frames.
+    pub fn set_wallpaper_instant(&mut self, img: &DecodedImage) -> Result<(), GfxError> {
+        self.load_incoming(img)?;
+        self.progress = 1.0;
+        self.target = 1.0;
+        self.last_frame = Instant::now();
         Ok(())
     }
 

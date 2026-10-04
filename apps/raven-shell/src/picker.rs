@@ -80,6 +80,7 @@ pub struct Picker {
     scale: f32,
     items: Vec<WallpaperItem>,
     thumbs: Vec<Option<Thumb>>,
+    thumb_cursor: usize,
     current: PathBuf,
     list: List,
     hover: Option<usize>,
@@ -114,33 +115,13 @@ impl Picker {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&ctx.device, &config);
-        let mut ui_renderer = UiRenderer::new(ctx.clone(), format);
+        let ui_renderer = UiRenderer::new(ctx.clone(), format);
 
         let mut items = service.provider().list();
         items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let mut thumbs = Vec::with_capacity(items.len());
-        for item in &items {
-            let thumb = match raven_decode::thumbnail_path(&item.path, 320) {
-                Ok(img) => {
-                    let aspect = img.aspect();
-                    match upload_rgba(&ctx, &img, "picker thumb") {
-                        Ok((view, _)) => Some(Thumb {
-                            tex: ui_renderer.register_texture(&view),
-                            aspect,
-                        }),
-                        Err(e) => {
-                            log::warn!("thumb upload {}: {e}", item.path.display());
-                            None
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!("thumb decode {}: {e}", item.path.display());
-                    None
-                }
-            };
-            thumbs.push(thumb);
-        }
+        // Thumbnails decode/upload incrementally in `pump_thumbs` so opening
+        // the picker never blocks the shell for seconds.
+        let thumbs = items.iter().map(|_| None).collect();
 
         Ok(Self {
             layer,
@@ -156,6 +137,7 @@ impl Picker {
             scale: 0.94,
             items,
             thumbs,
+            thumb_cursor: 0,
             current: service.config().wallpaper.clone(),
             list: List::new(77),
             hover: None,
@@ -170,6 +152,51 @@ impl Picker {
 
     pub fn is_animating(&self) -> bool {
         matches!(self.phase, Phase::Opening | Phase::Closing)
+    }
+
+    /// True while some thumbnails still need decoding.
+    pub fn thumbs_pending(&self) -> bool {
+        self.thumb_cursor < self.items.len()
+    }
+
+    /// Decode and upload thumbnails until `budget_ms` is spent; returns how
+    /// many were loaded. Call once per frame so the shell stays responsive.
+    pub fn pump_thumbs(&mut self, budget_ms: f32) -> usize {
+        let start = std::time::Instant::now();
+        let mut loaded = 0;
+        while self.thumb_cursor < self.items.len() {
+            let idx = self.thumb_cursor;
+            self.thumb_cursor += 1;
+            let path = self.items[idx].path.clone();
+            self.thumbs[idx] = match raven_decode::thumbnail_path(&path, 320) {
+                Ok(img) => {
+                    let aspect = img.aspect();
+                    let ctx = Arc::clone(&self.ctx);
+                    match upload_rgba(&ctx, &img, "picker thumb") {
+                        Ok((view, _)) => Some(Thumb {
+                            tex: self.ui_renderer.register_texture(&view),
+                            aspect,
+                        }),
+                        Err(e) => {
+                            log::warn!("thumb upload {}: {e}", path.display());
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("thumb decode {}: {e}", path.display());
+                    None
+                }
+            };
+            loaded += 1;
+            if start.elapsed().as_secs_f32() * 1000.0 >= budget_ms {
+                break;
+            }
+        }
+        if loaded > 0 {
+            self.needs_redraw = true;
+        }
+        loaded
     }
 
     /// Begin (or reverse back into) the open animation.

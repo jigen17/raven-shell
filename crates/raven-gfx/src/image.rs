@@ -3,12 +3,11 @@
 use crate::context::{GfxContext, GfxError};
 use raven_decode::DecodedImage;
 
-/// Upload an RGBA8 image as a texture view. Returns (view, aspect ratio).
-pub fn upload_rgba(
+fn create_texture(
     ctx: &GfxContext,
     img: &DecodedImage,
     label: &str,
-) -> Result<(wgpu::TextureView, f32), GfxError> {
+) -> Result<(wgpu::Texture, f32), GfxError> {
     let size = wgpu::Extent3d {
         width: img.width.max(1),
         height: img.height.max(1),
@@ -42,9 +41,31 @@ pub fn upload_rgba(
         size,
     );
 
+    Ok((tex, size.width as f32 / size.height as f32))
+}
+
+/// Upload an RGBA8 image as a texture view. Returns (view, aspect ratio).
+pub fn upload_rgba(
+    ctx: &GfxContext,
+    img: &DecodedImage,
+    label: &str,
+) -> Result<(wgpu::TextureView, f32), GfxError> {
+    let (tex, aspect) = create_texture(ctx, img, label)?;
+    Ok((tex.create_view(&Default::default()), aspect))
+}
+
+/// Upload once into a single texture, returning two views over it — for the
+/// renderer's A/B slots when both start on the same image (halves the VRAM).
+pub fn upload_rgba_pair(
+    ctx: &GfxContext,
+    img: &DecodedImage,
+    label: &str,
+) -> Result<(wgpu::TextureView, wgpu::TextureView, f32), GfxError> {
+    let (tex, aspect) = create_texture(ctx, img, label)?;
     Ok((
         tex.create_view(&Default::default()),
-        size.width as f32 / size.height as f32,
+        tex.create_view(&Default::default()),
+        aspect,
     ))
 }
 

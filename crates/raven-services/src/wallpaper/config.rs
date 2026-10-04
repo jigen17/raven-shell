@@ -11,13 +11,60 @@ pub enum WallpaperFillMode {
     Tile,
 }
 
-/// Wallpaper transition animation type.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum WallpaperAnimationType {
+/// Wallpaper transition style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimationStyle {
     Fade,
     Slide,
     Random,
     None,
+}
+
+/// Highest effect index understood by the transition shader (0..=19).
+pub const EFFECT_MAX: u32 = 19;
+
+/// Configured transition: a named style, or an explicit effect number.
+/// Serialized untagged, so old configs keep working: `"Fade"` or `7`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WallpaperAnimationType {
+    Style(AnimationStyle),
+    Effect(u32),
+}
+
+impl Default for WallpaperAnimationType {
+    fn default() -> Self {
+        Self::Style(AnimationStyle::Fade)
+    }
+}
+
+/// What one wallpaper change actually runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedAnimation {
+    /// Shader effect `0..=19`.
+    Effect(u32),
+    /// Swap instantly — no transition frames.
+    Instant,
+}
+
+impl WallpaperAnimationType {
+    /// Pick the effect for one change: an explicit `wall set <mode>` always
+    /// wins over the configured style; `Random` draws a fresh effect each time.
+    pub fn resolve(&self, explicit: Option<u32>) -> ResolvedAnimation {
+        if let Some(m) = explicit {
+            return ResolvedAnimation::Effect(m.min(EFFECT_MAX));
+        }
+        match self {
+            Self::Effect(m) => ResolvedAnimation::Effect((*m).min(EFFECT_MAX)),
+            Self::Style(AnimationStyle::Fade) => ResolvedAnimation::Effect(0),
+            Self::Style(AnimationStyle::Slide) => ResolvedAnimation::Effect(1),
+            Self::Style(AnimationStyle::Random) => {
+                use rand::Rng;
+                ResolvedAnimation::Effect(rand::thread_rng().gen_range(0..=EFFECT_MAX))
+            }
+            Self::Style(AnimationStyle::None) => ResolvedAnimation::Instant,
+        }
+    }
 }
 
 /// Time-based wallpaper configuration.
@@ -82,7 +129,7 @@ impl Default for WallpaperConfig {
             randomized: false,
             randomized_interval: 3_600_000,
             fill_mode: WallpaperFillMode::Cover,
-            animation: WallpaperAnimationType::Fade,
+            animation: WallpaperAnimationType::Style(AnimationStyle::Fade),
             time_based: false,
             time_based_wallpapers: TimeBasedWallpapers::default(),
         }
@@ -112,5 +159,77 @@ impl WallpaperConfig {
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_string_animation() {
+        let a: WallpaperAnimationType = serde_json::from_str("\"Fade\"").unwrap();
+        assert_eq!(a, WallpaperAnimationType::Style(AnimationStyle::Fade));
+        let a: WallpaperAnimationType = serde_json::from_str("\"None\"").unwrap();
+        assert_eq!(a, WallpaperAnimationType::Style(AnimationStyle::None));
+    }
+
+    #[test]
+    fn parses_effect_number() {
+        let a: WallpaperAnimationType = serde_json::from_str("7").unwrap();
+        assert_eq!(a, WallpaperAnimationType::Effect(7));
+    }
+
+    #[test]
+    fn serializes_untagged() {
+        let a = WallpaperAnimationType::Style(AnimationStyle::Random);
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"Random\"");
+        let a = WallpaperAnimationType::Effect(3);
+        assert_eq!(serde_json::to_string(&a).unwrap(), "3");
+    }
+
+    #[test]
+    fn explicit_mode_wins() {
+        let a = WallpaperAnimationType::Style(AnimationStyle::None);
+        assert_eq!(a.resolve(Some(5)), ResolvedAnimation::Effect(5));
+        let a = WallpaperAnimationType::Effect(9);
+        assert_eq!(a.resolve(Some(2)), ResolvedAnimation::Effect(2));
+    }
+
+    #[test]
+    fn explicit_mode_clamped_to_effect_range() {
+        let a = WallpaperAnimationType::Style(AnimationStyle::Fade);
+        assert_eq!(a.resolve(Some(99)), ResolvedAnimation::Effect(EFFECT_MAX));
+    }
+
+    #[test]
+    fn styles_map_to_effects() {
+        let fade = WallpaperAnimationType::Style(AnimationStyle::Fade);
+        assert_eq!(fade.resolve(None), ResolvedAnimation::Effect(0));
+        let slide = WallpaperAnimationType::Style(AnimationStyle::Slide);
+        assert_eq!(slide.resolve(None), ResolvedAnimation::Effect(1));
+        let none = WallpaperAnimationType::Style(AnimationStyle::None);
+        assert_eq!(none.resolve(None), ResolvedAnimation::Instant);
+        let eff = WallpaperAnimationType::Effect(7);
+        assert_eq!(eff.resolve(None), ResolvedAnimation::Effect(7));
+    }
+
+    #[test]
+    fn random_stays_in_range() {
+        let a = WallpaperAnimationType::Style(AnimationStyle::Random);
+        for _ in 0..32 {
+            match a.resolve(None) {
+                ResolvedAnimation::Effect(m) => assert!(m <= EFFECT_MAX),
+                ResolvedAnimation::Instant => panic!("random must pick an effect"),
+            }
+        }
+    }
+
+    #[test]
+    fn default_resolves_to_fade() {
+        assert_eq!(
+            WallpaperAnimationType::default().resolve(None),
+            ResolvedAnimation::Effect(0)
+        );
     }
 }

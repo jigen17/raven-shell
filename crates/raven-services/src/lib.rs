@@ -11,4 +11,4 @@ pub mod power;
 pub mod audio;
 pub mod compositor;
 
-pub use wallpaper::{WallpaperConfig, WallpaperService};
+pub use wallpaper::{ResolvedAnimation, WallpaperConfig, WallpaperService};

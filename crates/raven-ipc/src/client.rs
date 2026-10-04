@@ -7,7 +7,7 @@ mod imp {
     use super::{Path, PathBuf};
     use crate::IpcError;
     use std::cell::RefCell;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
     use std::time::Duration;
@@ -17,14 +17,17 @@ mod imp {
     use calloop::{Interest, Mode, PostAction};
     use calloop::LoopHandle;
 
-    /// Send one line, half-close, wait for the reply (5 s timeout).
+    /// Send one line, half-close, wait for the reply line (5 s timeout).
+    /// Reads exactly one line — a server that keeps its side of the socket
+    /// open after replying no longer makes this hang until the timeout.
     pub fn send(path: &Path, line: &str) -> Result<String, IpcError> {
         let mut stream = UnixStream::connect(path)?;
         stream.write_all(format!("{}\n", line.trim_end()).as_bytes())?;
         stream.shutdown(std::net::Shutdown::Write)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = std::io::BufReader::new(stream);
         let mut out = String::new();
-        stream.read_to_string(&mut out)?;
+        reader.read_line(&mut out)?;
         Ok(out)
     }
 

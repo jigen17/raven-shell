@@ -304,17 +304,26 @@ mod imp {
                     }
                 }
 
+                // A one-shot client already got its reply: drop our read half
+                // too, so the connection fully closes and the client sees EOF
+                // instead of waiting for its own timeout.
+                if !i.borrow().conns.contains_key(&id) {
+                    return Ok(PostAction::Remove);
+                }
+
                 if eof {
                     // A half-closed one-shot client still gets its async reply;
                     // a subscribed daemon dying must unregister its topic.
-                    let subscribed = i
-                        .borrow()
-                        .conns
-                        .get(&id)
-                        .map(|c| c.subscribed)
+                    let mut inn = i.borrow_mut();
+                    let subscribed = inn.conns.get(&id).map(|c| c.subscribed).unwrap_or(false);
+                    let in_flight = inn
+                        .pending
+                        .map(|(target, waiter)| target == id || waiter == id)
                         .unwrap_or(false);
                     if subscribed {
-                        i.borrow_mut().drop_conn(id);
+                        inn.drop_conn(id);
+                    } else if !in_flight {
+                        inn.conns.remove(&id);
                     }
                     return Ok(PostAction::Remove);
                 }

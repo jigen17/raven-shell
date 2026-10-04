@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use raven_gfx::{GfxContext, Renderer};
 use raven_ipc::Response;
-use raven_services::WallpaperService;
+use raven_services::{ResolvedAnimation, WallpaperService};
 use raven_wayland::panel::LayerOpts;
 
 use smithay_client_toolkit::compositor::CompositorState;
@@ -217,7 +217,13 @@ impl Wallpaper {
             Err(e) => return Response::Err(format!("decode {e}")),
         };
         let renderer = self.renderer.as_mut().expect("checked above");
-        if let Err(e) = renderer.set_wallpaper(&img, mode, origin) {
+        // Explicit CLI mode wins; otherwise the configured style decides.
+        let resolved = service.config().animation.resolve(mode);
+        let result = match resolved {
+            ResolvedAnimation::Instant => renderer.set_wallpaper_instant(&img),
+            ResolvedAnimation::Effect(m) => renderer.set_wallpaper(&img, Some(m), origin),
+        };
+        if let Err(e) = result {
             return Response::Err(e.to_string());
         }
         if let Err(e) = service.set_current(path.clone()) {

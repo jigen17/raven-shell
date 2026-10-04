@@ -293,7 +293,7 @@ impl UiRenderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: quad_stride,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -357,6 +357,20 @@ impl UiRenderer {
         self.textures.remove(&id);
     }
 
+    /// Grow the instance buffer *before* any staging happens. Replacing it
+    /// mid-frame would orphan data already staged at earlier offsets.
+    fn ensure_capacity(&mut self, size: u64) {
+        if size > self.instance_capacity {
+            self.instance_capacity = (size * 2).max(64 * 1024);
+            self.instances = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui instances"),
+                size: self.instance_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+    }
+
     fn stage(&mut self, bytes: &[u8]) -> u64 {
         let mut offset = (self.cursor + INSTANCE_ALIGN - 1) / INSTANCE_ALIGN * INSTANCE_ALIGN;
         if offset + bytes.len() as u64 > self.instance_capacity {
@@ -397,13 +411,18 @@ impl UiRenderer {
             Rects { offset: u64, count: u32 },
             Quads { tex: TextureId, offset: u64, count: u32 },
         }
+        enum Batch {
+            Scissor(Option<PxRect>),
+            Rects(Vec<RectInstance>),
+            Quads(TextureId, Vec<QuadInstance>),
+        }
 
-        let mut runs: Vec<Run> = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
         let mut i = 0;
         while i < cmds.len() {
             match &cmds[i] {
                 DrawCmd::Scissor(area) => {
-                    runs.push(Run::Scissor(*area));
+                    batches.push(Batch::Scissor(*area));
                     i += 1;
                 }
                 DrawCmd::Rect(_) => {
@@ -412,11 +431,7 @@ impl UiRenderer {
                         data.push(*r);
                         i += 1;
                     }
-                    let offset = self.stage(bytemuck::cast_slice(&data));
-                    runs.push(Run::Rects {
-                        offset,
-                        count: data.len() as u32,
-                    });
+                    batches.push(Batch::Rects(data));
                 }
                 DrawCmd::Quad { tex, .. } => {
                     let tex_id = *tex;
@@ -430,9 +445,42 @@ impl UiRenderer {
                             _ => break,
                         }
                     }
+                    batches.push(Batch::Quads(tex_id, data));
+                }
+            }
+        }
+
+        let rect_stride = std::mem::size_of::<RectInstance>() as u64;
+        let quad_stride = std::mem::size_of::<QuadInstance>() as u64;
+        let mut cursor = 0u64;
+        for b in &batches {
+            let len = match b {
+                Batch::Rects(d) => d.len() as u64 * rect_stride,
+                Batch::Quads(_, d) => d.len() as u64 * quad_stride,
+                Batch::Scissor(_) => 0,
+            };
+            if len > 0 {
+                cursor = (cursor + INSTANCE_ALIGN - 1) / INSTANCE_ALIGN * INSTANCE_ALIGN;
+                cursor += len;
+            }
+        }
+        self.ensure_capacity(cursor);
+
+        let mut runs: Vec<Run> = Vec::new();
+        for b in batches {
+            match b {
+                Batch::Scissor(area) => runs.push(Run::Scissor(area)),
+                Batch::Rects(data) => {
+                    let offset = self.stage(bytemuck::cast_slice(&data));
+                    runs.push(Run::Rects {
+                        offset,
+                        count: data.len() as u32,
+                    });
+                }
+                Batch::Quads(tex, data) => {
                     let offset = self.stage(bytemuck::cast_slice(&data));
                     runs.push(Run::Quads {
-                        tex: tex_id,
+                        tex,
                         offset,
                         count: data.len() as u32,
                     });
