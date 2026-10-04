@@ -153,7 +153,7 @@ mod imp {
     /// answers [`Route::Respond`] or [`Route::Forward`]s the raw line to a
     /// subscribed daemon; the daemon's next line is relayed back to the
     /// original sender. Connections are closed after their reply unless they
-    /// subscribed (half-close from one-shot clients like ravenctl is fine —
+    /// subscribed (half-close from one-shot clients like `raven wall status` is fine —
     /// the write side stays open until the reply goes out).
     pub fn attach<D: 'static>(
         handle: &LoopHandle<'static, D>,

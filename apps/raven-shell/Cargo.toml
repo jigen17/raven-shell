@@ -3,6 +3,10 @@ name = "raven-shell"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "raven"
+path = "src/main.rs"
+
 [dependencies]
 raven-core = { workspace = true }
 raven-ipc = { workspace = true }

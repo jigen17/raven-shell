@@ -1,8 +1,8 @@
 //! Wallpaper service: config, schedulers, current selection.
 //!
 //! Selecting a wallpaper *returns a path* — applying it (rendering the
-//! transition) is the caller's job (raven-wall). This crate never renders
-//! and never shells out.
+//! transition) is the caller's job (the shell's wallpaper module). This crate
+//! never renders and never shells out.
 
 pub mod config;
 pub mod scheduler;

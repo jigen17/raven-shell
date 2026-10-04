@@ -11,8 +11,6 @@ members = [
     "crates/raven-config",
     "crates/raven-ipc",
     "apps/raven-shell",
-    "apps/raven-wall",
-    "apps/ravenctl",
 ]
 
 [workspace.dependencies]

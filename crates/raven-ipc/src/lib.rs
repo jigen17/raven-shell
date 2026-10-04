@@ -1,9 +1,10 @@
 //! raven-ipc — shell-wide unix socket protocol + server/client library.
 //!
 //! Transport and line protocol only. One socket for the whole shell
-//! (`$XDG_RUNTIME_DIR/raven.sock`): raven-shell hosts it, daemons like
-//! raven-wall subscribe to topics (`sub wall`) and receive relayed commands,
-//! ravenctl sends one-shot commands and prints the reply.
+//! (`$XDG_RUNTIME_DIR/raven.sock`): the `raven` binary hosts it and handles
+//! every command in-process (wallpaper, picker, quit), clients send one-shot
+//! commands and print the reply, and `sub <topic>` remains available to
+//! external relays.
 //!
 //! Unix sockets are unix-only: on non-unix targets the API still exists but
 //! returns [`IpcError::Unsupported`] so the workspace stays checkable.

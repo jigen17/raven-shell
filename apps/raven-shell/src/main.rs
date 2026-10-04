@@ -1,10 +1,12 @@
-//! raven-shell — the shell host.
+//! raven — the desktop shell: one app, one process.
 //!
-//! One calloop loop runs everything: the shell-wide unix socket
-//! (`$XDG_RUNTIME_DIR/raven.sock`), the wayland connection, and the wallpaper
-//! picker panel (overlay layer surface, wgpu-rendered thumbnails).
+//! With no arguments it runs the whole shell: wayland surfaces (wallpaper
+//! background, wallpaper picker), the wgpu renderers, and the control socket
+//! (`$XDG_RUNTIME_DIR/raven.sock`) for external scripts. With arguments it is
+//! the client: `raven wall set <path>`, `raven picker toggle`, `raven quit`.
 
 mod picker;
+mod wallpaper;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,7 +16,7 @@ use calloop_wayland_source::WaylandSource;
 use picker::{Action, Picker};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
-use raven_ipc::{attach, bind, socket_path, Command, IpcHandle, PickerAction, Route};
+use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Response, Route};
 use raven_services::WallpaperService;
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
@@ -42,9 +44,22 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
+use wallpaper::Wallpaper;
+
+const USAGE: &str = "\
+raven — the raven desktop shell
+
+usage:
+  raven                               run the shell
+  raven wall set <path> [mode] [x y]   set wallpaper (effect 0..19, origin 0..1)
+  raven wall next                      rotate wallpaper
+  raven wall status                    show current wallpaper
+  raven picker [open|close|toggle]     wallpaper picker panel
+  raven quit                           stop the shell
+";
+
 struct Shell {
     exit: bool,
-    ipc: IpcHandle,
     conn: Connection,
     qh: QueueHandle<Shell>,
     registry_state: RegistryState,
@@ -55,6 +70,7 @@ struct Shell {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     service: WallpaperService,
+    wallpaper: Wallpaper,
     theme: Theme,
     ui: Ui,
     input: InputState,
@@ -66,6 +82,32 @@ struct Shell {
 fn main() {
     env_logger::init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        run();
+        return;
+    }
+    if args[0] == "help" || args[0] == "--help" {
+        print!("{USAGE}");
+        return;
+    }
+
+    let line = args.join(" ");
+    match raven_ipc::send(&socket_path("raven.sock"), &line) {
+        Ok(reply) => {
+            print!("{reply}");
+            if reply.starts_with("err") {
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("raven: {e} (is the shell running?)");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run() {
     let mut event_loop: EventLoop<Shell> =
         EventLoop::try_new().expect("couldn't create event loop");
     let handle = event_loop.handle();
@@ -74,18 +116,18 @@ fn main() {
     let listener = match bind(&path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("raven-shell: couldn't bind {}: {e}", path.display());
+            eprintln!("raven: couldn't bind {}: {e}", path.display());
             std::process::exit(1);
         }
     };
-    let ipc = attach(&handle, listener, |shell, _id, line| route(shell, line))
+    attach(&handle, listener, |shell, _id, line| route(shell, line))
         .expect("couldn't attach ipc server");
     log::info!("listening on {}", path.display());
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("raven-shell: wayland: {e}");
+            eprintln!("raven: wayland: {e}");
             std::process::exit(1);
         }
     };
@@ -93,6 +135,7 @@ fn main() {
     let qh = event_queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("wlr-layer-shell");
+    let wallpaper = Wallpaper::create(&compositor, &layer_shell, &qh);
     WaylandSource::new(conn.clone(), event_queue)
         .insert(handle.clone())
         .expect("wayland source");
@@ -108,7 +151,6 @@ fn main() {
 
     let mut shell = Shell {
         exit: false,
-        ipc,
         conn,
         qh,
         registry_state,
@@ -119,6 +161,7 @@ fn main() {
         keyboard: None,
         pointer: None,
         service,
+        wallpaper,
         theme: Theme::dark(),
         ui: Ui::new(),
         input: InputState::new(),
@@ -129,7 +172,7 @@ fn main() {
 
     while !shell.exit {
         if let Err(e) = event_loop.dispatch(None, &mut shell) {
-            eprintln!("raven-shell: loop error: {e}");
+            eprintln!("raven: loop error: {e}");
             break;
         }
         shell.tick();
@@ -149,15 +192,20 @@ fn route(shell: &mut Shell, line: &str) -> Route {
             shell.picker_action(action);
             Route::Respond("ok\n".into())
         }
-        Command::WallSet { .. }
-        | Command::WallNext
-        | Command::WallStatus
-        | Command::WallQuit => Route::Forward {
-            topic: "wall".into(),
-            line: line.to_string(),
-        },
+        Command::WallSet { path, mode, origin } => {
+            let resp = shell.wallpaper.apply(&mut shell.service, path, mode, origin);
+            Route::Respond(resp.to_wire())
+        }
+        Command::WallNext => {
+            let resp = shell.wallpaper.next(&mut shell.service);
+            Route::Respond(resp.to_wire())
+        }
+        Command::WallStatus => Route::Respond(shell.wallpaper.status().to_wire()),
+        Command::WallQuit => Route::Respond(
+            "err: the wallpaper runs inside the shell now (use quit)\n".into(),
+        ),
         Command::Subscribe(_) => {
-            Route::Respond("err: malformed sub (usage: sub <topic>)\n".into())
+            Route::Respond("err: everything runs in-process; no topics\n".into())
         }
         Command::Unparsed(raw) => Route::Respond(format!("err: unknown command ({raw})\n")),
     }
@@ -245,9 +293,12 @@ impl Shell {
             }
         }
         if let Some(path) = apply {
-            log::info!("picker: apply {}", path.display());
-            self.ipc
-                .topic("wall", format!("wall set {}", path.display()));
+            match self.wallpaper.apply(&mut self.service, path, None, None) {
+                Response::Ok | Response::OkMsg(_) => {
+                    log::info!("picker: wallpaper applied")
+                }
+                Response::Err(e) => log::error!("picker apply: {e}"),
+            }
             request_close = true;
         }
         if request_close {
@@ -354,7 +405,11 @@ impl CompositorHandler for Shell {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if let Some(p) = self.picker.as_mut() {
+        if self.wallpaper.wl_surface() == surface {
+            if self.wallpaper.on_frame() {
+                self.exit = true;
+            }
+        } else if let Some(p) = self.picker.as_mut() {
             if p.layer.wl_surface() == surface {
                 p.on_frame();
             }
@@ -382,7 +437,10 @@ impl CompositorHandler for Shell {
 
 impl LayerShellHandler for Shell {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if let Some(p) = &self.picker {
+        if self.wallpaper.wl_surface() == layer.wl_surface() {
+            log::info!("wallpaper surface closed by compositor, exiting");
+            self.exit = true;
+        } else if let Some(p) = &self.picker {
             if p.layer.wl_surface() == layer.wl_surface() {
                 log::info!("picker surface closed by compositor");
                 self.picker = None;
@@ -392,13 +450,16 @@ impl LayerShellHandler for Shell {
 
     fn configure(
         &mut self,
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
         layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if let Some(p) = self.picker.as_mut() {
+        if self.wallpaper.wl_surface() == layer.wl_surface() {
+            let (w, h) = configure.new_size;
+            self.wallpaper.configure(conn, w, h, &mut self.service);
+        } else if let Some(p) = self.picker.as_mut() {
             if p.layer.wl_surface() == layer.wl_surface() {
                 p.configure(configure.new_size.0, configure.new_size.1);
             }

@@ -1958,25 +1958,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "raven-wall"
-version = "0.1.0"
-dependencies = [
- "calloop",
- "calloop-wayland-source",
- "env_logger",
- "log",
- "raven-core",
- "raven-decode",
- "raven-gfx",
- "raven-ipc",
- "raven-services",
- "raven-wayland",
- "smithay-client-toolkit",
- "wayland-client",
- "wgpu",
-]
-
-[[package]]
 name = "raven-wayland"
 version = "0.1.0"
 dependencies = [
@@ -1991,13 +1972,6 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wgpu",
-]
-
-[[package]]
-name = "ravenctl"
-version = "0.1.0"
-dependencies = [
- "raven-ipc",
 ]
 
 [[package]]
