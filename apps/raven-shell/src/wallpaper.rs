@@ -1,10 +1,13 @@
 //! Wallpaper background: a fullscreen `Layer::Background` surface with the
 //! wgpu transition renderer, living inside the shell process. The shell's
-//! wayland handlers drive configure/frame; `wall *` commands call in directly.
+//! wayland handlers drive configure/frame; decoding happens on worker threads
+//! ([`crate::jobs`]) and lands here through [`Wallpaper::apply_decoded`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use raven_decode::DecodedImage;
 use raven_gfx::{GfxContext, Renderer};
 use raven_ipc::Response;
 use raven_services::{ResolvedAnimation, WallpaperService};
@@ -27,8 +30,10 @@ pub struct Wallpaper {
     frame_pending: bool,
     renderer: Option<Renderer>,
     current: Option<PathBuf>,
-    /// `wall set` that arrived before the first configure (GPU not ready yet).
-    pending_apply: Option<(PathBuf, Option<u32>, Option<[f32; 2]>)>,
+    /// A decoded wallpaper that arrived before the first configure.
+    pending_decoded: Option<(PathBuf, DecodedImage)>,
+    /// When the outstanding frame callback was requested (starvation clock).
+    requested_at: Instant,
 }
 
 impl Wallpaper {
@@ -52,7 +57,8 @@ impl Wallpaper {
             frame_pending: false,
             renderer: None,
             current: None,
-            pending_apply: None,
+            pending_decoded: None,
+            requested_at: Instant::now(),
         }
     }
 
@@ -60,17 +66,28 @@ impl Wallpaper {
         self.layer.wl_surface()
     }
 
-    /// Layer-shell configure: the first one brings up the GPU, later ones
-    /// resize the renderer.
+    /// Layer-shell configure: the first one brings up the GPU (no decoding —
+    /// the startup wallpaper goes through a worker job). Returns the initial
+    /// path to submit when there is no already-decoded seed.
     pub fn configure(
         &mut self,
         conn: &Connection,
         width: u32,
         height: u32,
+        fallback: (u32, u32),
         service: &mut WallpaperService,
-    ) {
+    ) -> Option<PathBuf> {
+        let (fw, fh) = if fallback.0 > 0 && fallback.1 > 0 {
+            fallback
+        } else {
+            (1920, 1080)
+        };
         let (w, h) = if width == 0 || height == 0 {
-            (self.width.max(1920), self.height.max(1080))
+            if self.width > 0 && self.height > 0 {
+                (self.width, self.height)
+            } else {
+                (fw, fh)
+            }
         } else {
             (width, height)
         };
@@ -79,21 +96,66 @@ impl Wallpaper {
 
         if !self.configured {
             self.configured = true;
-            self.init_gpu(conn, service);
-            if self.renderer.is_some() {
-                self.draw();
+            let seed = self.pending_decoded.take();
+            let initial = seed.as_ref().map(|(_, img)| img);
+            if !self.init_gpu(conn, initial) {
+                if let Some(seed) = seed {
+                    self.pending_decoded = Some(seed);
+                }
+                return None;
             }
+            let next = if let Some((path, _)) = seed {
+                if let Err(e) = service.set_current(path.clone()) {
+                    log::warn!("save config: {e}");
+                }
+                self.current = Some(path);
+                None
+            } else {
+                self.initial_path(service)
+            };
+            // Bootstrap present: a fresh swapchain's first acquire cannot
+            // block, and without a buffer the surface never maps — frame
+            // callbacks would never arrive.
+            let _ = self.draw();
+            next
         } else if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize(w, h);
-            self.draw();
+            let _ = self.draw();
+            None
+        } else {
+            None
         }
     }
 
-    /// Compositor asks for the next frame. Returns true when the process
-    /// should exit (GPU out of memory).
+    /// Compositor asks for the next frame — the only place we may acquire a
+    /// swapchain image. Returns true when the process should exit (GPU out of
+    /// memory).
     pub fn on_frame(&mut self) -> bool {
         self.frame_pending = false;
         self.draw()
+    }
+
+    /// Per-tick housekeeping. Never draws: `get_current_texture` blocks until
+    /// the compositor releases a buffer, and calling it outside frame
+    /// pacing (occluded surfaces withhold callbacks) wedges the whole event
+    /// loop — IPC goes silent and everything reads EAGAIN. Instead, request
+    /// frames while a transition runs, and settle animations whose callbacks
+    /// starve for 2 s so state stays consistent without a draw.
+    pub fn tick(&mut self) {
+        let animating = self.renderer.as_ref().is_some_and(|r| r.is_animating());
+        if !animating {
+            return;
+        }
+        if self.frame_pending {
+            if self.requested_at.elapsed() > Duration::from_secs(2) {
+                log::warn!("wallpaper frame callbacks starved, settling transition");
+                if let Some(r) = self.renderer.as_mut() {
+                    r.settle();
+                }
+            }
+        } else {
+            self.request_redraw();
+        }
     }
 
     /// One frame: advance the transition, draw, schedule the next only while
@@ -103,7 +165,15 @@ impl Wallpaper {
             return false;
         };
         let animating = renderer.step();
-        match renderer.draw_frame() {
+        let t = Instant::now();
+        crate::watchdog::draw(1);
+        let result = renderer.draw_frame();
+        crate::watchdog::draw(0);
+        let took = t.elapsed();
+        if took > Duration::from_millis(300) {
+            log::warn!("wallpaper draw took {took:?}");
+        }
+        match result {
             Ok(()) => {}
             Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
                 let (w, h) = renderer.size;
@@ -124,21 +194,24 @@ impl Wallpaper {
     fn request_redraw(&mut self) {
         if !self.frame_pending {
             self.frame_pending = true;
+            self.requested_at = Instant::now();
             let surface = self.layer.wl_surface().clone();
             self.layer.wl_surface().frame(&self.qh, surface);
             self.layer.commit();
         }
     }
 
-    /// Bring up the GPU now that we know the surface size.
-    fn init_gpu(&mut self, conn: &Connection, service: &mut WallpaperService) {
+    /// Bring up the GPU now that we know the surface size. Never decodes —
+    /// `seed` is an already-decoded image that arrived from a worker.
+    fn init_gpu(&mut self, conn: &Connection, seed: Option<&DecodedImage>) -> bool {
+        let t = std::time::Instant::now();
         let instance = GfxContext::new_instance();
         let (display, window) = raven_wayland::raw_handles(conn, self.layer.wl_surface());
         let surface = match unsafe { GfxContext::create_surface(&instance, display, window) } {
             Ok(s) => s,
             Err(e) => {
                 log::error!("wallpaper surface: {e}");
-                return;
+                return false;
             }
         };
         let ctx = match GfxContext::init(instance, &surface, wgpu::PowerPreference::HighPerformance)
@@ -146,76 +219,51 @@ impl Wallpaper {
             Ok(ctx) => ctx,
             Err(e) => {
                 log::error!("gpu init: {e}");
-                return;
+                return false;
             }
         };
-
-        // A pending command wins over whatever the config remembers.
-        let (path, mode, origin) = match self.pending_apply.take() {
-            Some(p) => p,
-            None => (service.config().wallpaper.clone(), None, None),
-        };
-        let first = self.first_image(&path, service);
-        let initial = first.as_ref().map(|(_, img)| img);
 
         let renderer = match Renderer::new(
             Arc::clone(&ctx),
             surface,
             (self.width, self.height),
-            initial,
+            seed,
         ) {
             Ok(r) => r,
             Err(e) => {
                 log::error!("renderer: {e}");
-                return;
+                return false;
             }
         };
-        if let Some((used, _)) = first {
-            if let Err(e) = service.set_current(used.clone()) {
-                log::warn!("save config: {e}");
-            }
-            self.current = Some(used);
-        }
-        // The renderer starts static on `initial`; `mode`/`origin` only shape
-        // the *next* transition, so a pre-configure `wall set` lands as the
-        // starting image.
-        let _ = (mode, origin);
+        log::info!("wallpaper gpu init took {}ms", t.elapsed().as_millis());
         self.renderer = Some(renderer);
+        true
     }
 
-    /// Decode `path`, else the first wallpaper in the provider directory.
-    fn first_image(
-        &self,
-        path: &PathBuf,
-        service: &WallpaperService,
-    ) -> Option<(PathBuf, raven_decode::DecodedImage)> {
-        if !path.as_os_str().is_empty() {
-            if let Ok(img) = raven_decode::decode_path(path) {
-                return Some((path.clone(), img));
-            }
-            log::warn!("couldn't decode {path:?}, falling back to first wallpaper");
+    /// The path to show at startup: the configured wallpaper, else the first
+    /// file in the provider directory — resolved without decoding.
+    fn initial_path(&self, service: &WallpaperService) -> Option<PathBuf> {
+        let configured = service.config().wallpaper.clone();
+        if !configured.as_os_str().is_empty() && configured.is_file() {
+            return Some(configured);
         }
-        let item = service.provider().list().into_iter().next()?;
-        let img = raven_decode::decode_path(&item.path).ok()?;
-        Some((item.path, img))
+        service.provider().list().into_iter().next().map(|i| i.path)
     }
 
-    /// Apply a wallpaper: decode, transition, persist.
-    pub fn apply(
+    /// Apply an already-decoded wallpaper: transition, persist, draw. Called
+    /// from the main thread only — decoding happened on a worker.
+    pub fn apply_decoded(
         &mut self,
         service: &mut WallpaperService,
         path: PathBuf,
+        img: DecodedImage,
         mode: Option<u32>,
         origin: Option<[f32; 2]>,
     ) -> Response {
         if self.renderer.is_none() {
-            self.pending_apply = Some((path, mode, origin));
+            self.pending_decoded = Some((path, img));
             return Response::Ok;
         }
-        let img = match raven_decode::decode_path(&path) {
-            Ok(img) => img,
-            Err(e) => return Response::Err(format!("decode {e}")),
-        };
         let renderer = self.renderer.as_mut().expect("checked above");
         // Explicit CLI mode wins; otherwise the configured style decides.
         let resolved = service.config().animation.resolve(mode);
@@ -230,18 +278,21 @@ impl Wallpaper {
             log::warn!("save config: {e}");
         }
         self.current = Some(path);
+        // Draw on the next frame callback — acquiring a swapchain image here
+        // (outside frame pacing) can block the event loop forever.
         self.request_redraw();
         Response::Ok
     }
 
-    pub fn next(&mut self, service: &mut WallpaperService) -> Response {
+    /// Next wallpaper path without applying it (interval scheduler, else
+    /// plain round-robin over the folder). Decoding is the caller's job.
+    pub fn next_path(&mut self, service: &mut WallpaperService) -> Option<PathBuf> {
         if let Some(next) = service.next_interval() {
-            return self.apply(service, next, None, None);
+            return Some(next);
         }
-        // No interval scheduler configured: plain round-robin over the folder.
         let items = service.provider().list();
         if items.is_empty() {
-            return Response::Err("no wallpapers available".into());
+            return None;
         }
         let idx = self
             .current
@@ -249,8 +300,7 @@ impl Wallpaper {
             .and_then(|c| items.iter().position(|i| &i.path == c))
             .map(|i| (i + 1) % items.len())
             .unwrap_or(0);
-        let path = items[idx].path.clone();
-        self.apply(service, path, None, None)
+        Some(items[idx].path.clone())
     }
 
     pub fn status(&self) -> Response {

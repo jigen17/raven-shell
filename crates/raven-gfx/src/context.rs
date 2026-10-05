@@ -97,13 +97,16 @@ impl GfxContext {
         }))
     }
 
-    /// sRGB surface format if the adapter offers one.
+    /// sRGB surface format if the adapter offers one; a surface the
+    /// compositor has lost reports no formats, so fall back instead of
+    /// indexing an empty list.
     pub fn surface_format(&self, surface: &wgpu::Surface) -> wgpu::TextureFormat {
         let caps = surface.get_capabilities(&self.adapter);
         caps.formats
             .iter()
             .find(|f| f.is_srgb())
             .copied()
-            .unwrap_or(caps.formats[0])
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
     }
 }

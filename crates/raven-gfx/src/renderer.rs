@@ -64,6 +64,44 @@ fn make_bind_group(
     })
 }
 
+/// A non-blocking present mode: pacing comes from the caller's own frame
+/// callbacks, never from the swapchain waiting on the compositor. Fifo
+/// (the default) can block `get_current_texture` indefinitely while the
+/// compositor holds a buffer — the same trap as swap interval 1 in GL.
+pub fn pick_present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    use wgpu::PresentMode;
+    if caps.present_modes.contains(&PresentMode::Mailbox) {
+        PresentMode::Mailbox
+    } else if caps.present_modes.contains(&PresentMode::Immediate) {
+        PresentMode::Immediate
+    } else {
+        PresentMode::Fifo
+    }
+}
+
+/// Configure `surface` without panicking: a surface the compositor has
+/// temporarily lost reports empty capabilities, and wgpu validates the
+/// config against them. Returns false when the configure was skipped.
+pub fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    ctx: &GfxContext,
+    config: &mut wgpu::SurfaceConfiguration,
+) -> bool {
+    let caps = surface.get_capabilities(&ctx.adapter);
+    if caps.present_modes.is_empty() {
+        return false;
+    }
+    config.present_mode = pick_present_mode(&caps);
+    if !caps.formats.is_empty() && !caps.formats.contains(&config.format) {
+        config.format = caps.formats[0];
+    }
+    if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&config.alpha_mode) {
+        config.alpha_mode = caps.alpha_modes[0];
+    }
+    surface.configure(&ctx.device, config);
+    true
+}
+
 impl Renderer {
     /// Configure `surface` for `size` and build the transition pipeline.
     /// `initial` seeds both slots; `None` starts on solid black.
@@ -74,17 +112,24 @@ impl Renderer {
         initial: Option<&DecodedImage>,
     ) -> Result<Self, GfxError> {
         let surface_format = ctx.surface_format(&surface);
-        let surface_config = wgpu::SurfaceConfiguration {
+        let caps = surface.get_capabilities(&ctx.adapter);
+        let mut surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: size.0.max(1),
             height: size.1.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: surface.get_capabilities(&ctx.adapter).alpha_modes[0],
+            present_mode: pick_present_mode(&caps),
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 3,
         };
-        surface.configure(&ctx.device, &surface_config);
+        if !configure_surface(&surface, &ctx, &mut surface_config) {
+            log::warn!("wallpaper surface configure skipped (no capabilities)");
+        }
 
         // Both slots start with the same image: one upload, two views over
         // the same texture (half the VRAM of two full copies).
@@ -226,7 +271,9 @@ impl Renderer {
             self.size = (w, h);
             self.surface_config.width = w;
             self.surface_config.height = h;
-            self.surface.configure(&self.ctx.device, &self.surface_config);
+            if !configure_surface(&self.surface, &self.ctx, &mut self.surface_config) {
+                log::warn!("wallpaper resize configure skipped (no capabilities)");
+            }
         }
     }
 
@@ -299,6 +346,13 @@ impl Renderer {
 
     pub fn is_animating(&self) -> bool {
         self.progress != self.target
+    }
+
+    /// Jump the transition to its final state without drawing — used when
+    /// frame callbacks stop arriving (occluded surface) so animation state
+    /// resolves while the shell keeps running.
+    pub fn settle(&mut self) {
+        self.progress = self.target;
     }
 
     /// Draw one frame. Caller handles Lost/Outdated (resize + retry) like the

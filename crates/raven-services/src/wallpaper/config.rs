@@ -119,10 +119,27 @@ pub struct WallpaperConfig {
     pub time_based_wallpapers: TimeBasedWallpapers,
 }
 
+/// Expand a leading `~/` against the home directory; anything else passes through.
+pub fn expand_tilde(path: &PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    path.clone()
+}
+
 impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
             dir: dirs::picture_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
                 .unwrap_or_else(|| PathBuf::from("~"))
                 .join("ravenshell"),
             wallpaper: PathBuf::from(""),
@@ -146,10 +163,15 @@ impl WallpaperConfig {
     pub fn load() -> Result<Self, String> {
         let path = Self::config_path();
         if !path.exists() {
-            return Ok(Self::default());
+            let mut c = Self::default();
+            c.dir = expand_tilde(&c.dir);
+            return Ok(c);
         }
         let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&content).map_err(|e| e.to_string())
+        let mut config: Self = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+        config.dir = expand_tilde(&config.dir);
+        config.wallpaper = expand_tilde(&config.wallpaper);
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -231,5 +253,23 @@ mod tests {
             WallpaperAnimationType::default().resolve(None),
             ResolvedAnimation::Effect(0)
         );
+    }
+
+    #[test]
+    fn expands_tilde_against_home() {
+        let home = match dirs::home_dir() {
+            Some(h) => h,
+            None => return,
+        };
+        assert_eq!(expand_tilde(&PathBuf::from("~")), home);
+        assert_eq!(
+            expand_tilde(&PathBuf::from("~/Pictures/ravenshell")),
+            home.join("Pictures/ravenshell")
+        );
+        assert_eq!(
+            expand_tilde(&PathBuf::from("/abs/x")),
+            PathBuf::from("/abs/x")
+        );
+        assert_eq!(expand_tilde(&PathBuf::from("")), PathBuf::from(""));
     }
 }

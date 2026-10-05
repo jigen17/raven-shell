@@ -5,18 +5,24 @@
 //! (`$XDG_RUNTIME_DIR/raven.sock`) for external scripts. With arguments it is
 //! the client: `raven wall set <path>`, `raven picker toggle`, `raven quit`.
 
+mod jobs;
 mod picker;
 mod wallpaper;
+mod watchdog;
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use calloop::generic::{Generic, NoIoDrop};
 use calloop::EventLoop;
+use calloop::{Interest, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
+use jobs::{Done, Job, Workers};
 use picker::{Action, Picker};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
-use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Response, Route};
+use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
 use raven_services::WallpaperService;
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
@@ -79,6 +85,17 @@ struct Shell {
     /// `picker open` received over IPC — created on the next tick, not in the
     /// route callback, so the client always gets an instant reply.
     want_picker: bool,
+    /// Decode workers: results come back through the wake socket source.
+    workers: Workers,
+    /// Ordering for wallpaper jobs: only results newer than
+    /// `wall_applied_seq` are applied (rapid `wall set` can finish out of order).
+    wall_seq: u64,
+    wall_applied_seq: u64,
+    /// Picker instance counter; thumbnail results from older instances drop.
+    picker_gen: u32,
+    /// Logical size of the output our surfaces are on (learned from
+    /// `surface_enter`) — the fallback when a configure says 0×0.
+    output_size: (u32, u32),
     last_tick: Instant,
 }
 
@@ -114,6 +131,25 @@ fn run() {
     let mut event_loop: EventLoop<Shell> =
         EventLoop::try_new().expect("couldn't create event loop");
     let handle = event_loop.handle();
+
+    // Workers decode off-thread and ping this socketpair; the loop wakes,
+    // drains results and applies them between wayland events.
+    let (workers, wake_r) = Workers::new();
+    handle
+        .insert_source(
+            Generic::new(wake_r, Interest::READ, Mode::Level),
+            |_, wake: &mut NoIoDrop<std::os::unix::net::UnixStream>, shell: &mut Shell| {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = wake.as_ref().read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                shell.on_jobs();
+                Ok(PostAction::Continue)
+            },
+        )
+        .expect("job wake source");
 
     let path = socket_path("raven.sock");
     let listener = match bind(&path) {
@@ -171,15 +207,25 @@ fn run() {
         pending: Vec::new(),
         picker: None,
         want_picker: false,
+        workers,
+        wall_seq: 0,
+        wall_applied_seq: 0,
+        picker_gen: 0,
+        output_size: (0, 0),
         last_tick: Instant::now(),
     };
 
+    watchdog::spawn();
+
     while !shell.exit {
-        if let Err(e) = event_loop.dispatch(None, &mut shell) {
+        if let Err(e) =
+            event_loop.dispatch(Some(Duration::from_millis(500)), &mut shell)
+        {
             eprintln!("raven: loop error: {e}");
             break;
         }
         shell.tick();
+        watchdog::beat();
     }
 
     let _ = std::fs::remove_file(socket_path("raven.sock"));
@@ -197,13 +243,19 @@ fn route(shell: &mut Shell, line: &str) -> Route {
             Route::Respond("ok\n".into())
         }
         Command::WallSet { path, mode, origin } => {
-            let resp = shell.wallpaper.apply(&mut shell.service, path, mode, origin);
-            Route::Respond(resp.to_wire())
+            if !path.is_file() {
+                return Route::Respond(format!("err: no such file {}\n", path.display()));
+            }
+            shell.submit_wallpaper(path, mode, origin);
+            Route::Respond("ok\n".into())
         }
-        Command::WallNext => {
-            let resp = shell.wallpaper.next(&mut shell.service);
-            Route::Respond(resp.to_wire())
-        }
+        Command::WallNext => match shell.wallpaper.next_path(&mut shell.service) {
+            Some(path) => {
+                shell.submit_wallpaper(path, None, None);
+                Route::Respond("ok\n".into())
+            }
+            None => Route::Respond("err: no wallpapers available\n".into()),
+        },
         Command::WallStatus => Route::Respond(shell.wallpaper.status().to_wire()),
         Command::WallQuit => Route::Respond(
             "err: the wallpaper runs inside the shell now (use quit)\n".into(),
@@ -216,6 +268,77 @@ fn route(shell: &mut Shell, line: &str) -> Route {
 }
 
 impl Shell {
+    /// Queue a wallpaper decode on a worker; `on_jobs` applies the result.
+    fn submit_wallpaper(&mut self, path: PathBuf, mode: Option<u32>, origin: Option<[f32; 2]>) {
+        self.wall_seq += 1;
+        self.workers.submit(Job::Wallpaper {
+            seq: self.wall_seq,
+            path,
+            mode,
+            origin,
+        });
+    }
+
+    /// Apply finished jobs (called from the wake source).
+    fn on_jobs(&mut self) {
+        for done in self.workers.drain() {
+            match done {
+                Done::Wallpaper {
+                    seq,
+                    path,
+                    mode,
+                    origin,
+                    result,
+                } => {
+                    if seq <= self.wall_applied_seq {
+                        continue;
+                    }
+                    self.wall_applied_seq = seq;
+                    match result {
+                        Ok(img) => {
+                            let resp =
+                                self.wallpaper
+                                    .apply_decoded(&mut self.service, path, img, mode, origin);
+                            if let raven_ipc::Response::Err(e) = resp {
+                                log::error!("wallpaper apply: {e}");
+                            }
+                        }
+                        Err(e) => log::error!("wallpaper decode: {e}"),
+                    }
+                }
+                Done::Thumbnail { gen, idx, result } => {
+                    if gen != self.picker_gen {
+                        continue;
+                    }
+                    if let Some(p) = self.picker.as_mut() {
+                        p.on_thumb(idx, result);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record the logical size of the output our surfaces are on, used as the
+    /// size fallback when a layer configure reports 0×0.
+    fn note_output(&mut self, output: &wl_output::WlOutput) {
+        let Some(info) = self.output_state.info(output) else {
+            return;
+        };
+        let size = info.logical_size.or_else(|| {
+            let s = info.scale_factor.max(1);
+            info.modes
+                .iter()
+                .find(|m| m.current)
+                .map(|m| (m.dimensions.0 / s, m.dimensions.1 / s))
+        });
+        if let Some((w, h)) = size {
+            if w > 0 && h > 0 {
+                log::info!("output {w}x{h} logical");
+                self.output_size = (w as u32, h as u32);
+            }
+        }
+    }
+
     fn picker_action(&mut self, action: PickerAction) {
         let visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         match action {
@@ -253,10 +376,16 @@ impl Shell {
             );
             opts.apply(&layer);
             layer.commit();
+            self.picker_gen += 1;
+            let gen = self.picker_gen;
             match Picker::create(&self.conn, layer, &self.service) {
-                Ok(p) => self.picker = Some(p),
+                Ok(mut p) => {
+                    p.gen = gen;
+                    self.picker = Some(p);
+                }
                 Err(e) => {
                     log::error!("picker init failed: {e}");
+                    eprintln!("raven: picker init failed: {e}");
                     return;
                 }
             }
@@ -264,12 +393,59 @@ impl Shell {
         if let Some(p) = self.picker.as_mut() {
             p.open();
         }
+        self.bootstrap_picker();
+    }
+
+    /// Present one frame right after open/configure: the surface needs a
+    /// buffer before the compositor sends frame callbacks, and a fresh
+    /// swapchain's first acquire can't block.
+    fn bootstrap_picker(&mut self) {
+        let Some(p) = self.picker.as_mut() else {
+            return;
+        };
+        if !p.configured || !p.is_visible() {
+            return;
+        }
+        let mut list = DrawList::default();
+        p.paint(&mut list, &self.theme);
+        let t = Instant::now();
+        watchdog::draw(2);
+        let mut result = p.draw(&list.cmds);
+        if matches!(
+            result,
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated)
+        ) {
+            let (w, h) = p.size;
+            let fallback = self.output_size;
+            log::warn!("picker bootstrap surface lost/outdated at {w}x{h}");
+            p.configure(w, h, fallback, true);
+            if p.configured {
+                p.paint(&mut list, &self.theme);
+                result = p.draw(&list.cmds);
+            }
+        }
+        match result {
+            Ok(()) => p.needs_redraw = false,
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("gpu out of memory, exiting");
+                self.exit = true;
+            }
+            Err(e) => log::warn!("picker bootstrap draw: {e}"),
+        }
+        watchdog::draw(0);
+        let took = t.elapsed();
+        if took > Duration::from_millis(300) {
+            log::warn!("picker bootstrap draw took {took:?}");
+        }
     }
 
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+
+        // Wallpaper draws only from frame callbacks (tick just paces them).
+        self.wallpaper.tick();
 
         // Build here, after the IPC route has already replied "ok".
         if self.want_picker {
@@ -311,12 +487,7 @@ impl Shell {
             }
         }
         if let Some(path) = apply {
-            match self.wallpaper.apply(&mut self.service, path, None, None) {
-                Response::Ok | Response::OkMsg(_) => {
-                    log::info!("picker: wallpaper applied")
-                }
-                Response::Err(e) => log::error!("picker apply: {e}"),
-            }
+            self.submit_wallpaper(path, None, None);
             request_close = true;
         }
         if request_close {
@@ -325,32 +496,35 @@ impl Shell {
             }
         }
 
+        // Top up thumbnail decodes on the workers (a couple in flight).
+        let mut thumb_jobs: Vec<(usize, PathBuf)> = Vec::new();
+        if let Some(p) = self.picker.as_mut() {
+            while p.loading_count() < 2 {
+                match p.take_pending_thumb() {
+                    Some(t) => thumb_jobs.push(t),
+                    None => break,
+                }
+            }
+        }
+        let gen = self.picker_gen;
+        for (idx, path) in thumb_jobs {
+            self.workers.submit(Job::Thumbnail { gen, idx, path });
+        }
+
         let Some(p) = self.picker.as_mut() else {
             return;
         };
         p.advance(dt);
-        p.pump_thumbs(6.0);
-        if (p.is_animating() || p.thumbs_pending()) && !p.frame_pending {
+        if !p.configured && p.is_visible() && p.size.0 > 0 {
+            let (w, h) = p.size;
+            let fallback = self.output_size;
+            p.configure(w, h, fallback, true);
+        }
+        if (p.needs_redraw || p.is_animating()) && p.configured && !p.frame_pending {
             p.frame_pending = true;
             let surface = p.layer.wl_surface().clone();
             p.layer.wl_surface().frame(&self.qh, surface);
             p.layer.commit();
-        }
-        if p.needs_redraw && p.configured {
-            let mut list = DrawList::default();
-            p.paint(&mut list, &self.theme);
-            match p.draw(&list.cmds) {
-                Ok(()) => p.needs_redraw = false,
-                Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
-                    let (w, h) = p.size;
-                    p.configure(w, h);
-                }
-                Err(wgpu::SurfaceError::OutOfMemory) => {
-                    log::error!("gpu out of memory, exiting");
-                    self.exit = true;
-                }
-                Err(_) => {}
-            }
         }
     }
 }
@@ -431,6 +605,31 @@ impl CompositorHandler for Shell {
         } else if let Some(p) = self.picker.as_mut() {
             if p.layer.wl_surface() == surface {
                 p.on_frame();
+                if p.is_visible() && p.needs_redraw && p.configured {
+                    let mut list = DrawList::default();
+                    p.paint(&mut list, &self.theme);
+                    let t = Instant::now();
+                    watchdog::draw(2);
+                    match p.draw(&list.cmds) {
+                        Ok(()) => p.needs_redraw = false,
+                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                            let (w, h) = p.size;
+                            let fallback = self.output_size;
+                            log::warn!("picker surface lost/outdated at {w}x{h}");
+                            p.configure(w, h, fallback, true);
+                        }
+                        Err(wgpu::SurfaceError::OutOfMemory) => {
+                            log::error!("gpu out of memory, exiting");
+                            self.exit = true;
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {}
+                    }
+                    watchdog::draw(0);
+                    let took = t.elapsed();
+                    if took > Duration::from_millis(300) {
+                        log::warn!("picker draw took {took:?}");
+                    }
+                }
             }
         }
     }
@@ -439,9 +638,17 @@ impl CompositorHandler for Shell {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        let mine = self.wallpaper.wl_surface() == surface
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.layer.wl_surface() == surface);
+        if mine {
+            self.note_output(output);
+        }
     }
 
     fn surface_leave(
@@ -477,11 +684,23 @@ impl LayerShellHandler for Shell {
     ) {
         if self.wallpaper.wl_surface() == layer.wl_surface() {
             let (w, h) = configure.new_size;
-            self.wallpaper.configure(conn, w, h, &mut self.service);
-        } else if let Some(p) = self.picker.as_mut() {
-            if p.layer.wl_surface() == layer.wl_surface() {
-                p.configure(configure.new_size.0, configure.new_size.1);
+            let fallback = self.output_size;
+            let initial = self
+                .wallpaper
+                .configure(conn, w, h, fallback, &mut self.service);
+            if let Some(path) = initial {
+                self.submit_wallpaper(path, None, None);
             }
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.layer.wl_surface() == layer.wl_surface())
+        {
+            let fallback = self.output_size;
+            if let Some(p) = self.picker.as_mut() {
+                p.configure(configure.new_size.0, configure.new_size.1, fallback, false);
+            }
+            self.bootstrap_picker();
         }
     }
 }

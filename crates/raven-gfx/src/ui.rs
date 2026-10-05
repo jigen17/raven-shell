@@ -235,6 +235,14 @@ impl UiRenderer {
             push_constant_ranges: &[],
         });
 
+        // `fs_rect` samples nothing — a layout without the texture group lets
+        // rect runs draw without a bind group at index 1.
+        let rect_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui rect layout"),
+            bind_group_layouts: &[&target_layout],
+            push_constant_ranges: &[],
+        });
+
         let blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -258,7 +266,7 @@ impl UiRenderer {
         let rect_stride = std::mem::size_of::<RectInstance>() as u64;
         let rect_pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ui rect pipeline"),
-            layout: Some(&layout),
+            layout: Some(&rect_layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: "vs_rect",

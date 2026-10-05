@@ -58,12 +58,25 @@ struct Thumb {
     aspect: f32,
 }
 
+/// Thumbnail lifecycle: `Pending` slots are submitted to the decode workers,
+/// `Loading` ones are in flight off-thread, `Ready` ones can be painted.
+enum ThumbSlot {
+    Pending,
+    Loading,
+    Failed,
+    Ready(Thumb),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Hidden,
     Opening,
     Open,
     Closing,
+    /// Waiting for the compositor to answer a frame callback after the last
+    /// present, so the null-unmap cannot strand an unanswered callback that
+    /// would wedge the GPU's next acquire forever.
+    Flushing,
 }
 
 pub struct Picker {
@@ -79,13 +92,16 @@ pub struct Picker {
     opacity: f32,
     scale: f32,
     items: Vec<WallpaperItem>,
-    thumbs: Vec<Option<Thumb>>,
-    thumb_cursor: usize,
+    thumbs: Vec<ThumbSlot>,
+    /// Generation counter from the shell: results from a previous picker
+    /// instance (recreated after a compositor close) are dropped.
+    pub gen: u32,
     current: PathBuf,
     list: List,
     hover: Option<usize>,
     pub frame_pending: bool,
     pub needs_redraw: bool,
+    flush_wait: f32,
 }
 
 impl Picker {
@@ -104,24 +120,27 @@ impl Picker {
             GfxContext::init(instance, &surface, wgpu::PowerPreference::HighPerformance)
                 .map_err(|e| e.to_string())?;
         let format = ctx.surface_format(&surface);
-        let config = wgpu::SurfaceConfiguration {
+        let caps = surface.get_capabilities(&ctx.adapter);
+        let mut config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: 1,
             height: 1,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: raven_gfx::pick_present_mode(&caps),
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 3,
         };
-        surface.configure(&ctx.device, &config);
+        if !raven_gfx::configure_surface(&surface, &ctx, &mut config) {
+            return Err("surface reports no capabilities".into());
+        }
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
 
         let mut items = service.provider().list();
         items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        // Thumbnails decode/upload incrementally in `pump_thumbs` so opening
-        // the picker never blocks the shell for seconds.
-        let thumbs = items.iter().map(|_| None).collect();
+        // Thumbnails decode on worker threads; `take_pending_thumb` hands out
+        // work and `on_thumb` receives results, so opening never blocks.
+        let thumbs = items.iter().map(|_| ThumbSlot::Pending).collect();
 
         Ok(Self {
             layer,
@@ -137,12 +156,13 @@ impl Picker {
             scale: 0.94,
             items,
             thumbs,
-            thumb_cursor: 0,
+            gen: 0,
             current: service.config().wallpaper.clone(),
             list: List::new(77),
             hover: None,
             frame_pending: false,
             needs_redraw: false,
+            flush_wait: 0.0,
         })
     }
 
@@ -151,52 +171,55 @@ impl Picker {
     }
 
     pub fn is_animating(&self) -> bool {
-        matches!(self.phase, Phase::Opening | Phase::Closing)
+        matches!(
+            self.phase,
+            Phase::Opening | Phase::Closing | Phase::Flushing
+        )
     }
 
-    /// True while some thumbnails still need decoding.
-    pub fn thumbs_pending(&self) -> bool {
-        self.thumb_cursor < self.items.len()
+    /// How many thumbnail decodes are in flight on workers right now.
+    pub fn loading_count(&self) -> usize {
+        self.thumbs
+            .iter()
+            .filter(|s| matches!(s, ThumbSlot::Loading))
+            .count()
     }
 
-    /// Decode and upload thumbnails until `budget_ms` is spent; returns how
-    /// many were loaded. Call once per frame so the shell stays responsive.
-    pub fn pump_thumbs(&mut self, budget_ms: f32) -> usize {
-        let start = std::time::Instant::now();
-        let mut loaded = 0;
-        while self.thumb_cursor < self.items.len() {
-            let idx = self.thumb_cursor;
-            self.thumb_cursor += 1;
-            let path = self.items[idx].path.clone();
-            self.thumbs[idx] = match raven_decode::thumbnail_path(&path, 320) {
-                Ok(img) => {
-                    let aspect = img.aspect();
-                    let ctx = Arc::clone(&self.ctx);
-                    match upload_rgba(&ctx, &img, "picker thumb") {
-                        Ok((view, _)) => Some(Thumb {
-                            tex: self.ui_renderer.register_texture(&view),
-                            aspect,
-                        }),
-                        Err(e) => {
-                            log::warn!("thumb upload {}: {e}", path.display());
-                            None
-                        }
+    /// Claim the next thumbnail decode: marks it `Loading` and returns its
+    /// index and path for [`crate::jobs::Job::Thumbnail`].
+    pub fn take_pending_thumb(&mut self) -> Option<(usize, PathBuf)> {
+        let idx = self
+            .thumbs
+            .iter()
+            .position(|s| matches!(s, ThumbSlot::Pending))?;
+        self.thumbs[idx] = ThumbSlot::Loading;
+        Some((idx, self.items[idx].path.clone()))
+    }
+
+    /// Apply a finished thumbnail decode (main thread: GPU upload only).
+    pub fn on_thumb(&mut self, idx: usize, result: Result<raven_decode::DecodedImage, String>) {
+        if idx >= self.thumbs.len() {
+            return;
+        }
+        let slot = match result {
+            Ok(img) => {
+                let aspect = img.aspect();
+                let ctx = Arc::clone(&self.ctx);
+                match upload_rgba(&ctx, &img, "picker thumb") {
+                    Ok((view, _)) => ThumbSlot::Ready(Thumb {
+                        tex: self.ui_renderer.register_texture(&view),
+                        aspect,
+                    }),
+                    Err(e) => {
+                        log::warn!("thumb upload {}: {e}", self.items[idx].path.display());
+                        ThumbSlot::Failed
                     }
                 }
-                Err(e) => {
-                    log::warn!("thumb decode {}: {e}", path.display());
-                    None
-                }
-            };
-            loaded += 1;
-            if start.elapsed().as_secs_f32() * 1000.0 >= budget_ms {
-                break;
             }
-        }
-        if loaded > 0 {
-            self.needs_redraw = true;
-        }
-        loaded
+            Err(_) => ThumbSlot::Failed,
+        };
+        self.thumbs[idx] = slot;
+        self.needs_redraw = true;
     }
 
     /// Begin (or reverse back into) the open animation.
@@ -206,7 +229,7 @@ impl Picker {
         self.needs_redraw = true;
     }
 
-    /// Fade out, then unmap.
+    /// Fade out, then flush the last present's frame callback before unmapping.
     pub fn request_close(&mut self) {
         if matches!(self.phase, Phase::Opening | Phase::Open) {
             self.phase = Phase::Closing;
@@ -230,9 +253,18 @@ impl Picker {
             Phase::Closing => {
                 self.opacity = 1.0 - self.tween.advance(dt);
                 if self.tween.done() {
-                    self.unmap();
+                    self.phase = Phase::Flushing;
+                    self.flush_wait = 0.0;
+                    self.needs_redraw = false;
                 } else {
                     self.needs_redraw = true;
+                }
+            }
+            Phase::Flushing => {
+                self.flush_wait += dt;
+                if self.flush_wait > 2.0 {
+                    log::warn!("picker frame flush timed out, unmapping anyway");
+                    self.unmap();
                 }
             }
             Phase::Open | Phase::Hidden => {}
@@ -246,23 +278,42 @@ impl Picker {
         self.phase = Phase::Hidden;
         self.opacity = 0.0;
         self.frame_pending = false;
+        self.needs_redraw = false;
+        self.configured = false;
         self.hover = None;
     }
 
-    pub fn configure(&mut self, width: u32, height: u32) {
+    pub fn configure(&mut self, width: u32, height: u32, fallback: (u32, u32), force: bool) {
+        let (fw, fh) = if fallback.0 > 0 && fallback.1 > 0 {
+            fallback
+        } else {
+            (1920, 1080)
+        };
         let (w, h) = if width == 0 || height == 0 {
             if self.size.0 == 0 {
-                (1920, 1080)
+                (fw, fh)
             } else {
                 self.size
             }
         } else {
             (width, height)
         };
+        let new_w = w.max(1);
+        let new_h = h.max(1);
+        let rebuild = force
+            || !self.configured
+            || self.config.width != new_w
+            || self.config.height != new_h;
         self.size = (w, h);
-        self.config.width = w.max(1);
-        self.config.height = h.max(1);
-        self.surface.configure(&self.ctx.device, &self.config);
+        self.config.width = new_w;
+        self.config.height = new_h;
+        if rebuild {
+            log::info!("picker surface configure {new_w}x{new_h} (force={force})");
+            if !raven_gfx::configure_surface(&self.surface, &self.ctx, &mut self.config) {
+                log::warn!("picker configure skipped (surface lost, no capabilities)");
+                return;
+            }
+        }
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -381,7 +432,7 @@ impl Picker {
             };
             list.fill_rect(cell, fade(bg, op), theme.radius_small);
             match &self.thumbs[idx] {
-                Some(t) => {
+                ThumbSlot::Ready(t) => {
                     let inner_cell = cell.shrink(Insets::uniform(4.0));
                     let (dw, dh) = fit(inner_cell.size(), t.aspect);
                     let dst = Rect::new(
@@ -397,7 +448,7 @@ impl Picker {
                         Color::WHITE.with_alpha(op),
                     );
                 }
-                None => {
+                _ => {
                     let ph = cell.shrink(Insets::uniform(6.0));
                     list.fill_rect(ph, fade(theme.surface_active, op), theme.radius_small);
                 }
@@ -435,6 +486,10 @@ impl Picker {
 
     pub fn on_frame(&mut self) {
         self.frame_pending = false;
+        if self.phase == Phase::Flushing {
+            self.unmap();
+            return;
+        }
         self.needs_redraw = true;
     }
 }
