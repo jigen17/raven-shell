@@ -1,14 +1,16 @@
-//! raven-services — state + change events, one module per integration.
+//! raven-services — state + change events for the shell's service layer.
 //!
-//! Never imports gfx or wayland. Services publish state; UI subscribes.
-pub mod wallpaper;
+//! The split is structural: two directories, two contracts.
+//!
+//! * [`local`] — services the shell owns outright: wallpaper scheduling,
+//!   compositor socket IPC. Runs in-process, config on disk, no bus.
+//! * [`dbus`] — services that live on the system bus: MPRIS players,
+//!   notifications, network, bluetooth, power, audio. Adapters over zbus.
+//!
+//! Both sides publish state and change events in the same shape and never
+//! import gfx or wayland, so the UI subscribes identically either way.
 
-pub mod notifications;
-pub mod mpris;
-pub mod network;
-pub mod bluetooth;
-pub mod power;
-pub mod audio;
-pub mod compositor;
+pub mod dbus;
+pub mod local;
 
-pub use wallpaper::{ResolvedAnimation, WallpaperConfig, WallpaperService};
+pub use local::{ResolvedAnimation, WallpaperConfig, WallpaperService};

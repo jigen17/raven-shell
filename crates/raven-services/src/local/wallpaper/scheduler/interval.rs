@@ -1,4 +1,4 @@
-use crate::wallpaper::config::WallpaperConfig;
+use crate::local::wallpaper::config::WallpaperConfig;
 use raven_providers::is_wallpaper;
 use rand::Rng;
 use std::path::PathBuf;

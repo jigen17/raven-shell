@@ -2,6 +2,7 @@
 //!
 //! Draws through raven-gfx; never touches wayland or D-Bus.
 
+pub mod text;
 pub mod theme;
 pub mod widgets;
 
@@ -10,4 +11,5 @@ pub use widgets::button::{icon_button_bg, Button};
 pub use widgets::list::List;
 pub use widgets::progress::ProgressBar;
 pub use widgets::slider::Slider;
+pub use widgets::text_input::{self, FieldEvent, TextInput};
 pub use widgets::{Event, Key, PointerButton, Ui};

@@ -105,4 +105,18 @@ impl WallpaperService {
         self.config.wallpaper = path;
         Ok(self.config.save()?)
     }
+
+    /// Re-read the config file so manual edits apply without a restart.
+    /// Returns `true` when the parsed config actually changed.
+    pub fn reload(&mut self) -> Result<bool, WallpaperError> {
+        let config = WallpaperConfig::load()?;
+        let changed = serde_json::to_string(&self.config).ok()
+            != serde_json::to_string(&config).ok();
+        self.interval = config.randomized.then(|| IntervalScheduler::new(&config));
+        self.time_scheduler = config
+            .time_based
+            .then(|| TimeBasedScheduler::new(config.time_based_wallpapers.clone()));
+        self.config = config;
+        Ok(changed)
+    }
 }

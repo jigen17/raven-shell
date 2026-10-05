@@ -4,7 +4,8 @@ use raven_core::color::Color;
 use raven_core::geometry::Rect;
 use raven_gfx::DrawList;
 
-use super::{Ui, Key};
+use super::{Key, Ui};
+use crate::text;
 use crate::theme::Theme;
 
 pub struct Button {
@@ -28,21 +29,21 @@ impl Button {
 
     /// Returns true on click (press + release over the button).
     pub fn interact(&mut self, ui: &mut Ui, rect: Rect) -> bool {
-        self.hovered = ui.hovered(rect) && self.enabled;
-        if self.enabled {
-            let capturing = ui.capture(self.id, rect);
-            self.pressed_look = capturing && ui.held;
-            let clicked = ui.click(self.id, rect) && self.hovered;
-            clicked
-        } else {
-            false
+        if !self.enabled {
+            self.hovered = false;
+            self.pressed_look = false;
+            return false;
         }
+        self.hovered = ui.hovered(rect);
+        let capturing = ui.capture(self.id, rect);
+        self.pressed_look = capturing && ui.held;
+        ui.click(self.id, rect) && self.hovered
     }
 
     /// Returns true on click, or when `confirm` is pressed while hovered.
     pub fn interact_with_key(&mut self, ui: &mut Ui, rect: Rect, confirm: Key) -> bool {
         let clicked = self.interact(ui, rect);
-        clicked || (self.hovered && ui.key_pressed(confirm))
+        clicked || (self.enabled && self.hovered && ui.key_pressed(confirm))
     }
 
     pub fn paint(&self, list: &mut DrawList, theme: &Theme, rect: Rect) {
@@ -69,6 +70,12 @@ impl Button {
         if !self.enabled {
             list.fill_rect(rect, theme.background.with_alpha(0.4), theme.radius_small);
         }
+        let px = theme.font_size;
+        let tw = text::width(&self.label, px);
+        let tx = rect.x + (rect.w - tw).max(0.0) * 0.5;
+        let ty = rect.y + (rect.h - px * 1.2).max(0.0) * 0.5;
+        let color = if self.enabled { theme.text } else { theme.text_dim };
+        text::draw(list, &self.label, tx, ty, px, color);
     }
 }
 

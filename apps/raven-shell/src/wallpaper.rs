@@ -34,6 +34,7 @@ pub struct Wallpaper {
     pending_decoded: Option<(PathBuf, DecodedImage)>,
     /// When the outstanding frame callback was requested (starvation clock).
     requested_at: Instant,
+    draw_errs: u8,
 }
 
 impl Wallpaper {
@@ -59,6 +60,7 @@ impl Wallpaper {
             current: None,
             pending_decoded: None,
             requested_at: Instant::now(),
+            draw_errs: 0,
         }
     }
 
@@ -176,6 +178,7 @@ impl Wallpaper {
         match result {
             Ok(()) => {}
             Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                log::warn!("wallpaper surface lost/outdated, reconfiguring");
                 let (w, h) = renderer.size;
                 renderer.resize(w, h);
             }
@@ -183,7 +186,12 @@ impl Wallpaper {
                 log::error!("gpu out of memory, exiting");
                 return true;
             }
-            Err(_) => {}
+            Err(e) => {
+                if self.draw_errs < 3 {
+                    self.draw_errs += 1;
+                    log::warn!("wallpaper draw err #{}: {e:?}", self.draw_errs);
+                }
+            }
         }
         if animating {
             self.request_redraw();
@@ -268,8 +276,14 @@ impl Wallpaper {
         // Explicit CLI mode wins; otherwise the configured style decides.
         let resolved = service.config().animation.resolve(mode);
         let result = match resolved {
-            ResolvedAnimation::Instant => renderer.set_wallpaper_instant(&img),
-            ResolvedAnimation::Effect(m) => renderer.set_wallpaper(&img, Some(m), origin),
+            ResolvedAnimation::Instant => {
+                log::info!("wallpaper transition instant");
+                renderer.set_wallpaper_instant(&img)
+            }
+            ResolvedAnimation::Effect(m) => {
+                log::info!("wallpaper transition effect {m}");
+                renderer.set_wallpaper(&img, Some(m), origin)
+            }
         };
         if let Err(e) = result {
             return Response::Err(e.to_string());

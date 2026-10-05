@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 raven-core = { workspace = true }
 raven-gfx = { workspace = true }
+fontdue = { workspace = true }
+log = { workspace = true }

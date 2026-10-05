@@ -44,6 +44,9 @@ pollster = "0.4"
 image = "0.25"
 bytemuck = { version = "1", features = ["derive"] }
 
+# text
+fontdue = "0.8"
+
 # common
 thiserror = "1"
 tracing = "0.1"

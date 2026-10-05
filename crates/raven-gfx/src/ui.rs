@@ -72,18 +72,26 @@ impl DrawList {
     }
 
     pub fn fill_rect(&mut self, r: Rect, color: Color, radius: f32) {
-        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None);
+        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None, 0.0);
+    }
+
+    pub fn fill_rect_shear(&mut self, r: Rect, color: Color, radius: f32, shear: f32) {
+        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None, shear);
     }
 
     pub fn stroke_rect(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
-        self.push_rect(
-            r,
-            Color::TRANSPARENT,
-            radius,
-            width,
-            color,
-            None,
-        );
+        self.push_rect(r, Color::TRANSPARENT, radius, width, color, None, 0.0);
+    }
+
+    pub fn stroke_rect_shear(
+        &mut self,
+        r: Rect,
+        color: Color,
+        radius: f32,
+        width: f32,
+        shear: f32,
+    ) {
+        self.push_rect(r, Color::TRANSPARENT, radius, width, color, None, shear);
     }
 
     pub fn panel(
@@ -95,7 +103,20 @@ impl DrawList {
         border_color: Color,
         shadow: Option<Shadow>,
     ) {
-        self.push_rect(r, fill, radius, border_width, border_color, shadow);
+        self.push_rect(r, fill, radius, border_width, border_color, shadow, 0.0);
+    }
+
+    pub fn panel_shear(
+        &mut self,
+        r: Rect,
+        fill: Color,
+        radius: f32,
+        border_width: f32,
+        border_color: Color,
+        shadow: Option<Shadow>,
+        shear: f32,
+    ) {
+        self.push_rect(r, fill, radius, border_width, border_color, shadow, shear);
     }
 
     fn push_rect(
@@ -106,13 +127,17 @@ impl DrawList {
         border: f32,
         stroke: Color,
         shadow: Option<Shadow>,
+        shear: f32,
     ) {
         let (shadow_rgba, misc) = match shadow {
             Some(s) => {
                 let lin = s.color.to_linear();
-                ([lin[0], lin[1], lin[2], lin[3]], [s.offset[0], s.offset[1], 0.0, 0.0])
+                (
+                    [lin[0], lin[1], lin[2], lin[3]],
+                    [s.offset[0], s.offset[1], shear, 0.0],
+                )
             }
-            None => ([0.0; 4], [0.0; 4]),
+            None => ([0.0; 4], [0.0, 0.0, shear, 0.0]),
         };
         self.cmds.push(DrawCmd::Rect(RectInstance {
             rect: [r.x, r.y, r.w, r.h],
@@ -125,29 +150,41 @@ impl DrawList {
     }
 
     pub fn quad(&mut self, tex: TextureId, dst: Rect, uv: [f32; 4], color: Color) {
-        self.cmds.push(DrawCmd::Quad {
-            tex,
-            quad: QuadInstance {
-                dst: [dst.x, dst.y, dst.w, dst.h],
-                uv,
-                color: color.to_linear(),
-                flags: [0.0, 0.0, 0.0, 0.0],
-            },
-        });
+        self.push_quad(tex, dst, uv, color, 0.0, false);
+    }
+
+    pub fn quad_shear(&mut self, tex: TextureId, dst: Rect, uv: [f32; 4], color: Color, shear: f32) {
+        self.push_quad(tex, dst, uv, color, shear, false);
     }
 
     pub fn image(&mut self, tex: TextureId, dst: Rect) {
         self.quad(tex, dst, [0.0, 0.0, 1.0, 1.0], Color::WHITE);
     }
 
+    pub fn image_shear(&mut self, tex: TextureId, dst: Rect, shear: f32) {
+        self.quad_shear(tex, dst, [0.0, 0.0, 1.0, 1.0], Color::WHITE, shear);
+    }
+
     pub fn glyph(&mut self, tex: TextureId, dst: Rect, uv: [f32; 4], color: Color) {
+        self.push_quad(tex, dst, uv, color, 0.0, true);
+    }
+
+    fn push_quad(
+        &mut self,
+        tex: TextureId,
+        dst: Rect,
+        uv: [f32; 4],
+        color: Color,
+        shear: f32,
+        glyph: bool,
+    ) {
         self.cmds.push(DrawCmd::Quad {
             tex,
             quad: QuadInstance {
                 dst: [dst.x, dst.y, dst.w, dst.h],
                 uv,
                 color: color.to_linear(),
-                flags: [1.0, 0.0, 0.0, 0.0],
+                flags: [glyph as u32 as f32, shear, 0.0, 0.0],
             },
         });
     }
@@ -164,11 +201,16 @@ pub struct UiRenderer {
     uniform: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
-    textures: HashMap<TextureId, wgpu::BindGroup>,
+    textures: HashMap<TextureId, TexSlot>,
     next_tex: u32,
     instances: wgpu::Buffer,
     instance_capacity: u64,
     cursor: u64,
+}
+
+struct TexSlot {
+    texture: Option<wgpu::Texture>,
+    bind: wgpu::BindGroup,
 }
 
 impl UiRenderer {
@@ -243,6 +285,8 @@ impl UiRenderer {
             push_constant_ranges: &[],
         });
 
+        // Straight-alpha shader in, premultiplied-alpha surface out: color
+        // over-blends by src.a, coverage accumulates as a proper `over`.
         let blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -250,7 +294,7 @@ impl UiRenderer {
                 operation: wgpu::BlendOperation::Add,
             },
             alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
+                src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
@@ -357,7 +401,99 @@ impl UiRenderer {
                 },
             ],
         });
-        self.textures.insert(id, bind);
+        self.textures.insert(id, TexSlot { texture: None, bind });
+        id
+    }
+
+    /// Create (or refresh in place) an RGBA texture owned by the renderer.
+    /// `id = None` allocates a new slot; an existing slot keeps its id stable
+    /// across resizes, so draw commands referencing it stay valid.
+    pub fn upsert_rgba(
+        &mut self,
+        id: Option<TextureId>,
+        label: &str,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> TextureId {
+        let (id, needs_new) = match id {
+            Some(existing) => {
+                let needs = match self.textures.get(&existing) {
+                    Some(slot) => slot
+                        .texture
+                        .as_ref()
+                        .map_or(true, |t| t.size().width != width || t.size().height != height),
+                    None => true,
+                };
+                (existing, needs)
+            }
+            None => {
+                let id = TextureId(self.next_tex);
+                self.next_tex += 1;
+                (id, true)
+            }
+        };
+
+        if needs_new {
+            let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui texture bind"),
+                layout: &self.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.ctx.sampler),
+                    },
+                ],
+            });
+            self.textures.insert(id, TexSlot {
+                texture: Some(texture),
+                bind,
+            });
+        }
+        if let Some(slot) = self.textures.get(&id) {
+            let texture = slot
+                .texture
+                .as_ref()
+                .expect("upsert target must own a texture");
+            self.ctx.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         id
     }
 
@@ -537,13 +673,13 @@ impl UiRenderer {
                     pass.draw(0..6, 0..*count);
                 }
                 Run::Quads { tex, offset, count } => {
-                    let bind = self
+                    let slot = self
                         .textures
                         .get(tex)
                         .expect("quad references unregistered texture");
                     pass.set_pipeline(&self.quad_pipeline);
                     pass.set_bind_group(0, &self.uniform_bind, &[]);
-                    pass.set_bind_group(1, bind, &[]);
+                    pass.set_bind_group(1, &slot.bind, &[]);
                     pass.set_vertex_buffer(0, self.instances.slice(*offset..));
                     pass.draw(0..6, 0..*count);
                 }

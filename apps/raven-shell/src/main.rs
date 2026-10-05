@@ -12,7 +12,7 @@ mod watchdog;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::EventLoop;
@@ -23,7 +23,7 @@ use picker::{Action, Picker};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
-use raven_services::WallpaperService;
+use raven_services::{WallpaperConfig, WallpaperService};
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
 use raven_wayland::panel::LayerOpts;
@@ -97,6 +97,10 @@ struct Shell {
     /// `surface_enter`) — the fallback when a configure says 0×0.
     output_size: (u32, u32),
     last_tick: Instant,
+    /// mtime of `wallpaper.json` — when it moves, the config is reloaded so
+    /// hand edits (e.g. `animation: "Random"`) apply live instead of being
+    /// silently overwritten by the next save.
+    wall_cfg_mtime: Option<SystemTime>,
 }
 
 fn main() {
@@ -213,6 +217,7 @@ fn run() {
         picker_gen: 0,
         output_size: (0, 0),
         last_tick: Instant::now(),
+        wall_cfg_mtime: None,
     };
 
     watchdog::spawn();
@@ -366,7 +371,7 @@ impl Shell {
         if self.picker.is_none() {
             let surface = self.compositor.create_surface(&self.qh);
             let mut opts = LayerOpts::fullscreen(Layer::Overlay, "raven-picker");
-            opts.keyboard = KeyboardInteractivity::OnDemand;
+            opts.keyboard = KeyboardInteractivity::Exclusive;
             let layer = self.layer_shell.create_layer_surface(
                 &self.qh,
                 surface,
@@ -391,7 +396,7 @@ impl Shell {
             }
         }
         if let Some(p) = self.picker.as_mut() {
-            p.open();
+            p.open(&mut self.ui);
         }
         self.bootstrap_picker();
     }
@@ -439,10 +444,37 @@ impl Shell {
         }
     }
 
+    /// Reload the wallpaper config when the file changes on disk, so manual
+    /// edits take effect immediately instead of being stomped by the next save.
+    fn watch_wallpaper_config(&mut self) {
+        let mtime = std::fs::metadata(WallpaperConfig::config_path())
+            .and_then(|m| m.modified())
+            .ok();
+        let Some(mtime) = mtime else {
+            self.wall_cfg_mtime = None;
+            return;
+        };
+        let Some(previous) = self.wall_cfg_mtime else {
+            self.wall_cfg_mtime = Some(mtime);
+            return;
+        };
+        self.wall_cfg_mtime = Some(mtime);
+        if mtime <= previous {
+            return;
+        }
+        match self.service.reload() {
+            Ok(true) => log::info!("wallpaper config reloaded"),
+            Ok(false) => {}
+            Err(e) => log::warn!("wallpaper config reload: {e}"),
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+
+        self.watch_wallpaper_config();
 
         // Wallpaper draws only from frame callbacks (tick just paces them).
         self.wallpaper.tick();
@@ -480,7 +512,7 @@ impl Shell {
         let mut request_close = false;
         let mut apply: Option<PathBuf> = None;
         if let Some(p) = self.picker.as_mut() {
-            match p.interact(&mut self.ui, &self.theme) {
+            match p.interact(&mut self.ui) {
                 Action::None => {}
                 Action::Close => request_close = true,
                 Action::Apply(path) => apply = Some(path),

@@ -99,7 +99,7 @@ impl Workers {
                     }
                 }
                 Job::Thumbnail { gen, idx, path } => {
-                    let result = raven_decode::thumbnail_path(&path, 320).map_err(|e| e.to_string());
+                    let result = raven_decode::thumbnail_path(&path, 640).map_err(|e| e.to_string());
                     if let Err(e) = &result {
                         log::warn!("thumb {}: {e}", path.display());
                     }

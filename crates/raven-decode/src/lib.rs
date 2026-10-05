@@ -47,7 +47,8 @@ pub fn decode_path(path: impl AsRef<Path>) -> Result<DecodedImage, DecodeError> 
 }
 
 /// Decode and downscale so the longest side fits in `max` px — for UI
-/// thumbnails.
+/// thumbnails. Composited over black: transparent source pixels must show
+/// as opaque black, not punch through whatever sits behind the thumb.
 pub fn thumbnail_path(path: impl AsRef<Path>, max: u32) -> Result<DecodedImage, DecodeError> {
     let path = path.as_ref();
     let img = image::open(path).map_err(|source| DecodeError::Image {
@@ -57,9 +58,23 @@ pub fn thumbnail_path(path: impl AsRef<Path>, max: u32) -> Result<DecodedImage, 
     let thumb = img.thumbnail(max, max);
     let rgba = thumb.to_rgba8();
     let (width, height) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    flatten_over_black(&mut raw);
     Ok(DecodedImage {
-        rgba: rgba.into_raw(),
+        rgba: raw,
         width,
         height,
     })
+}
+
+fn flatten_over_black(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a < 255 {
+            px[0] = (px[0] as u32 * a / 255) as u8;
+            px[1] = (px[1] as u32 * a / 255) as u8;
+            px[2] = (px[2] as u32 * a / 255) as u8;
+            px[3] = 255;
+        }
+    }
 }

@@ -5,6 +5,7 @@ pub mod button;
 pub mod list;
 pub mod progress;
 pub mod slider;
+pub mod text_input;
 
 use raven_core::geometry::{Point, Rect};
 
@@ -44,6 +45,8 @@ pub enum Event {
 }
 
 /// Frame-scoped input snapshot with press-capture (hot/active) semantics.
+/// Exactly one widget id owns the press at a time; focus is a single slot
+/// claimed through [`Ui::focus`] and read back through [`Ui::is_focused`].
 pub struct Ui {
     pub pointer: Point,
     pub held: bool,
@@ -52,6 +55,7 @@ pub struct Ui {
     released: bool,
     keys: Vec<Key>,
     active: Option<u64>,
+    focused: Option<u64>,
 }
 
 impl Default for Ui {
@@ -70,15 +74,21 @@ impl Ui {
             released: false,
             keys: Vec::new(),
             active: None,
+            focused: None,
         }
     }
 
     /// Clear per-frame edges; call once before dispatching the frame's events.
+    /// A press whose release was missed (widget gone, event dropped) is let
+    /// go here instead of being held forever.
     pub fn begin_frame(&mut self) {
         self.pressed = false;
         self.released = false;
         self.scroll = 0.0;
         self.keys.clear();
+        if !self.held {
+            self.active = None;
+        }
     }
 
     pub fn event(&mut self, e: Event) {
@@ -118,6 +128,11 @@ impl Ui {
         self.keys.contains(&key)
     }
 
+    /// Keys that went down this frame, in arrival order.
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+
     /// Capture the press for `id` if the pointer is over `rect` and nothing
     /// else holds it. Returns whether `id` currently owns the press.
     pub fn capture(&mut self, id: u64, rect: Rect) -> bool {
@@ -138,5 +153,20 @@ impl Ui {
 
     pub fn is_active(&self, id: u64) -> bool {
         self.active == Some(id)
+    }
+
+    /// Claim the focus slot for `id`. One slot: focusing steals from
+    /// whoever held it.
+    pub fn focus(&mut self, id: u64) {
+        self.focused = Some(id);
+    }
+
+    /// Release the focus slot.
+    pub fn blur(&mut self) {
+        self.focused = None;
+    }
+
+    pub fn is_focused(&self, id: u64) -> bool {
+        self.focused == Some(id)
     }
 }

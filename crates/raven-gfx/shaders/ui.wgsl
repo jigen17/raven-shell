@@ -13,14 +13,14 @@ struct RectInst {
     @location(2) fill: vec4f,   // linear rgba
     @location(3) stroke: vec4f, // linear rgba
     @location(4) shadow: vec4f, // linear rgb, a (0 = none)
-    @location(5) misc: vec4f,   // shadow_dx, shadow_dy, _, _
+    @location(5) misc: vec4f,   // shadow_dx, shadow_dy, shear, _
 };
 
 struct QuadInst {
     @location(0) dst: vec4f,  // x, y, w, h
     @location(1) uv: vec4f,   // u0, v0, u1, v1
     @location(2) color: vec4f,
-    @location(3) flags: vec4f, // x: 1 = glyph atlas (tint r channel), 0 = rgba image
+    @location(3) flags: vec4f, // x: glyph atlas (tint r channel), y: shear
 };
 
 fn corner(vi: u32) -> vec2f {
@@ -57,7 +57,8 @@ fn vs_rect(
 ) -> VsRectOut {
     var out: VsRectOut;
     let c = corner(vi);
-    let px = inst.rect.xy + c * inst.rect.zw;
+    var px = inst.rect.xy + c * inst.rect.zw;
+    px.x += inst.misc.z * (0.5 - c.y);
     out.pos = to_clip(px);
     out.local = c * inst.rect.zw;
     out.rect_size = inst.rect.zw;
@@ -123,7 +124,8 @@ fn vs_quad(
 ) -> VsQuadOut {
     var out: VsQuadOut;
     let c = corner(vi);
-    let px = inst.dst.xy + c * inst.dst.zw;
+    var px = inst.dst.xy + c * inst.dst.zw;
+    px.x += inst.flags.y * (0.5 - c.y);
     out.pos = to_clip(px);
     out.uv = mix(inst.uv.xy, inst.uv.zw, c);
     out.color = inst.color;

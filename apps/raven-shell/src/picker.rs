@@ -1,19 +1,25 @@
-//! Wallpaper picker: modal overlay layer surface with a scrollable thumbnail
-//! grid, open/close fade+scale animation, and click/Esc dismissal.
+//! Wallpaper picker: modal overlay layer surface styled after skwd-wall's
+//! "Slices" layout — a horizontal strip of sheared slats around the center
+//! card, search field below, arrow/wheel/hover/click selection, open/close
+//! fade+scale animation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use raven_core::anim::Tween;
 use raven_core::color::Color;
-use raven_core::geometry::{Insets, Rect};
+use raven_core::geometry::Rect;
 use raven_gfx::{upload_rgba, DrawList, GfxContext, TextureId, UiRenderer};
 use raven_providers::WallpaperItem;
 use raven_services::WallpaperService;
-use raven_ui::{Key, List, Theme, Ui};
+use raven_ui::{text, FieldEvent, Key, TextInput, Theme, Ui};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
+
+const SEARCH_ID: u64 = 1;
+const WHEEL_STEP: f32 = 10.0;
+const LERP_SPEED: f32 = 14.0;
 
 pub enum Action {
     None,
@@ -21,35 +27,73 @@ pub enum Action {
     Apply(PathBuf),
 }
 
+/// Strip geometry, small-screen first (skwd-wall's ≤1600 preset).
 #[derive(Clone, Copy)]
-struct Geom {
-    panel: Rect,
-    inner: Rect,
-    cell_w: f32,
-    cell_h: f32,
-    gap: f32,
-    cols: usize,
-    rows: usize,
+struct Params {
+    h: f32,
+    w: f32,
+    expanded: f32,
+    visible: usize,
+    skew: f32,
+    radius: f32,
 }
 
-impl Geom {
-    fn content_h(&self) -> f32 {
-        if self.rows == 0 {
-            0.0
+fn params(vw: f32) -> Params {
+    if vw <= 1600.0 {
+        Params {
+            h: 360.0,
+            w: 90.0,
+            expanded: 600.0,
+            visible: 8,
+            skew: 25.0,
+            radius: 16.0,
+        }
+    } else {
+        Params {
+            h: 520.0,
+            w: 135.0,
+            expanded: 924.0,
+            visible: 12,
+            skew: 35.0,
+            radius: 16.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliceGeom {
+    p: Params,
+    strip_y: f32,
+    x0: f32,
+    panel: Rect,
+    field: Rect,
+}
+
+impl SliceGeom {
+    /// Target left edge of card `i` when `sel` is the expanded center.
+    /// Neighbors interlock: each card's bounding box overlaps the previous
+    /// one by exactly `skew`, so the sheared edges tile with no gap.
+    fn target_x(&self, i: usize, sel: usize) -> f32 {
+        let stride = (self.p.w - self.p.skew).max(1.0);
+        if i == sel {
+            self.x0
+        } else if i > sel {
+            self.x0 + self.p.expanded - self.p.skew + (i - sel - 1) as f32 * stride
         } else {
-            self.rows as f32 * (self.cell_h + self.gap) - self.gap
+            self.x0 + self.p.skew - self.p.w - (sel - i - 1) as f32 * stride
         }
     }
 
-    fn cell(&self, idx: usize, scroll: f32) -> Rect {
-        let col = idx % self.cols;
-        let row = idx / self.cols;
-        Rect::new(
-            self.inner.x + col as f32 * (self.cell_w + self.gap),
-            self.inner.y + row as f32 * (self.cell_h + self.gap) - scroll,
-            self.cell_w,
-            self.cell_h,
-        )
+    fn target_w(&self, i: usize, sel: usize) -> f32 {
+        if i == sel {
+            self.p.expanded
+        } else {
+            self.p.w
+        }
+    }
+
+    fn card(&self, x: f32, w: f32) -> Rect {
+        Rect::new(x, self.strip_y, w, self.p.h)
     }
 }
 
@@ -97,8 +141,17 @@ pub struct Picker {
     /// instance (recreated after a compositor close) are dropped.
     pub gen: u32,
     current: PathBuf,
-    list: List,
+    /// Filtered item indices (search), selected position, animated card
+    /// x positions and widths (one per `vis` slot).
+    vis: Vec<usize>,
+    sel: usize,
+    x_pos: Vec<f32>,
+    w_pos: Vec<f32>,
+    query: String,
     hover: Option<usize>,
+    wheel_acc: f32,
+    field: TextInput,
+    font_px: f32,
     pub frame_pending: bool,
     pub needs_redraw: bool,
     flush_wait: f32,
@@ -134,6 +187,13 @@ impl Picker {
         if !raven_gfx::configure_surface(&surface, &ctx, &mut config) {
             return Err("surface reports no capabilities".into());
         }
+        log::info!(
+            "picker surface: alpha_mode={:?} format={:?} caps alpha={:?} formats={:?}",
+            config.alpha_mode,
+            config.format,
+            caps.alpha_modes,
+            caps.formats
+        );
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
 
         let mut items = service.provider().list();
@@ -158,8 +218,15 @@ impl Picker {
             thumbs,
             gen: 0,
             current: service.config().wallpaper.clone(),
-            list: List::new(77),
+            vis: Vec::new(),
+            sel: 0,
+            x_pos: Vec::new(),
+            w_pos: Vec::new(),
+            query: String::new(),
             hover: None,
+            wheel_acc: 0.0,
+            field: TextInput::new(SEARCH_ID).placeholder("Search wallpapers"),
+            font_px: Theme::dark().font_size,
             frame_pending: false,
             needs_redraw: false,
             flush_wait: 0.0,
@@ -223,7 +290,18 @@ impl Picker {
     }
 
     /// Begin (or reverse back into) the open animation.
-    pub fn open(&mut self) {
+    pub fn open(&mut self, ui: &mut Ui) {
+        log::info!("picker open() state=reset");
+        self.field.clear();
+        ui.blur();
+        self.query.clear();
+        self.wheel_acc = 0.0;
+        let keep = self
+            .items
+            .iter()
+            .position(|it| it.path == self.current);
+        self.rebuild_vis(keep);
+        text::prewarm(&mut self.ui_renderer, "Search wallpapers", self.font_px);
         self.phase = Phase::Opening;
         self.tween = Tween::new(0.0, 1.0, 0.16);
         self.needs_redraw = true;
@@ -231,6 +309,7 @@ impl Picker {
 
     /// Fade out, then flush the last present's frame callback before unmapping.
     pub fn request_close(&mut self) {
+        log::info!("picker request_close");
         if matches!(self.phase, Phase::Opening | Phase::Open) {
             self.phase = Phase::Closing;
             self.tween = Tween::new(0.0, 1.0, 0.13);
@@ -239,6 +318,9 @@ impl Picker {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        if self.is_visible() && !self.vis.is_empty() && self.x_pos.len() == self.vis.len() {
+            self.animate_slices(dt);
+        }
         match self.phase {
             Phase::Opening => {
                 self.opacity = self.tween.advance(dt);
@@ -271,7 +353,37 @@ impl Picker {
         }
     }
 
+    /// Ease card x/width toward their layout targets; keeps redrawing while
+    /// anything is still moving.
+    fn animate_slices(&mut self, dt: f32) {
+        let g = self.geom();
+        let k = 1.0 - (-dt * LERP_SPEED).exp();
+        let mut moving = false;
+        for i in 0..self.vis.len() {
+            let tx = g.target_x(i, self.sel);
+            let tw = g.target_w(i, self.sel);
+            let dx = tx - self.x_pos[i];
+            let dw = tw - self.w_pos[i];
+            if dx.abs() > 0.4 {
+                self.x_pos[i] += dx * k;
+                moving = true;
+            } else {
+                self.x_pos[i] = tx;
+            }
+            if dw.abs() > 0.4 {
+                self.w_pos[i] += dw * k;
+                moving = true;
+            } else {
+                self.w_pos[i] = tw;
+            }
+        }
+        if moving {
+            self.needs_redraw = true;
+        }
+    }
+
     fn unmap(&mut self) {
+        log::info!("picker unmap");
         let surface = self.layer.wl_surface();
         surface.attach(None, 0, 0);
         surface.commit();
@@ -315,70 +427,187 @@ impl Picker {
             }
         }
         self.configured = true;
+        if !self.vis.is_empty() {
+            let g = self.geom();
+            self.x_pos = (0..self.vis.len()).map(|i| g.target_x(i, self.sel)).collect();
+            self.w_pos = (0..self.vis.len()).map(|i| g.target_w(i, self.sel)).collect();
+        }
         self.needs_redraw = true;
     }
 
-    fn geom(&self, pad: f32) -> Geom {
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let pw = (w * 0.82).clamp(520.0, 1100.0);
-        let ph = (h * 0.8).clamp(380.0, 780.0);
-        let panel = Rect::new((w - pw) * 0.5, (h - ph) * 0.5, pw, ph);
-        let inner = panel.shrink(Insets::uniform(pad));
-        let gap = 10.0;
-        let cols = (((inner.w + gap) / 190.0) as usize)
-            .clamp(2, 7)
-            .max(1)
-            .min(self.items.len().max(1));
-        let cell_w = (inner.w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let cell_h = cell_w * 0.66;
-        let rows = if self.items.is_empty() {
-            0
-        } else {
-            (self.items.len() + cols - 1) / cols
-        };
-        Geom {
+    fn geom(&self) -> SliceGeom {
+        let vw = self.size.0 as f32;
+        let vh = self.size.1 as f32;
+        let p = params(vw);
+        let strip_y = vh * 0.5 - 30.0 - p.h * 0.5;
+        let x0 = vw * 0.5 - p.expanded * 0.5;
+        let panel_w = (640.0f32).min((vw - 60.0).max(240.0));
+        let panel_h = 110.0;
+        let panel = Rect::new((vw - panel_w) * 0.5, vh - panel_h - 24.0, panel_w, panel_h);
+        let field_h = 46.0;
+        let field = Rect::new(
+            panel.x + 18.0,
+            panel.y + (panel.h - field_h) * 0.5,
+            panel.w - 36.0,
+            field_h,
+        );
+        SliceGeom {
+            p,
+            strip_y,
+            x0,
             panel,
-            inner,
-            cell_w,
-            cell_h,
-            gap,
-            cols,
-            rows,
+            field,
         }
     }
 
-    pub fn interact(&mut self, ui: &mut Ui, theme: &Theme) -> Action {
+    /// Rebuild the filtered index list, keeping the previously selected
+    /// item when it survives the filter; snap positions to their targets.
+    fn rebuild_vis(&mut self, keep_item: Option<usize>) {
+        let q = self.query.to_lowercase();
+        self.vis = if q.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.name.to_lowercase().contains(&q))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let fallback = keep_item
+            .and_then(|item| self.vis.iter().position(|&i| i == item))
+            .unwrap_or(0);
+        self.sel = fallback.min(self.vis.len().saturating_sub(1));
+        self.hover = None;
+        let g = self.geom();
+        self.x_pos = (0..self.vis.len()).map(|i| g.target_x(i, self.sel)).collect();
+        self.w_pos = (0..self.vis.len()).map(|i| g.target_w(i, self.sel)).collect();
+    }
+
+    pub fn interact(&mut self, ui: &mut Ui) -> Action {
         if self.phase != Phase::Open || !self.configured {
             return Action::None;
         }
-        if ui.key_pressed(Key::Escape) {
+
+        let g = self.geom();
+        let field_focused = ui.is_focused(SEARCH_ID);
+        if !field_focused && ui.keys().iter().any(|k| matches!(k, Key::Char(_))) {
+            ui.focus(SEARCH_ID);
+            log::info!("picker type-to-focus");
+        }
+        let field_ev = self.field.interact(ui, g.field);
+        if field_ev != FieldEvent::None {
+            log::info!("picker field ev={field_ev:?}");
+        }
+        if ui.key_pressed(Key::Escape) && field_ev != FieldEvent::Blurred {
+            log::info!("picker interact action=Close (escape)");
             return Action::Close;
         }
 
-        let g = self.geom(theme.padding);
-        let content_h = g.content_h();
-        self.list.interact(ui, g.inner, content_h);
-
-        if ui.pressed() && !g.panel.contains(ui.pointer) {
-            return Action::Close;
+        if self.field.text() != self.query {
+            let keep = self.vis.get(self.sel).copied();
+            self.query = self.field.text().to_owned();
+            self.rebuild_vis(keep);
+            log::info!(
+                "picker query -> {:?} vis={} sel={}",
+                self.query,
+                self.vis.len(),
+                self.sel
+            );
+            self.needs_redraw = true;
         }
 
-        self.hover = None;
-        let scroll = self.list.offset();
-        for idx in 0..self.items.len() {
-            let cell = g.cell(idx, scroll);
-            if g.inner.contains(ui.pointer) && cell.contains(ui.pointer) {
-                self.hover = Some(idx);
-                break;
+        if !self.vis.is_empty() {
+            let focused = ui.is_focused(SEARCH_ID);
+            let n = self.vis.len() as i64;
+            let before = self.sel;
+            if ui.key_pressed(Key::Home) && !focused {
+                self.sel = 0;
+            } else if ui.key_pressed(Key::End) && !focused {
+                self.sel = (n - 1) as usize;
+            } else {
+                let step = if ui.key_pressed(Key::ArrowDown) || ui.key_pressed(Key::PageDown) {
+                    1
+                } else if ui.key_pressed(Key::ArrowUp) || ui.key_pressed(Key::PageUp) {
+                    -1
+                } else if !focused && ui.key_pressed(Key::ArrowRight) {
+                    1
+                } else if !focused && ui.key_pressed(Key::ArrowLeft) {
+                    -1
+                } else {
+                    0
+                };
+                if step != 0 {
+                    self.sel = (((self.sel as i64 + step) % n + n) % n) as usize;
+                }
+            }
+            if self.sel != before {
+                log::info!(
+                    "picker sel -> {} item={}",
+                    self.sel,
+                    self.vis.get(self.sel).map(|&i| i).unwrap_or(usize::MAX)
+                );
+                self.needs_redraw = true;
             }
         }
 
-        if let Some(idx) = self.hover {
-            let cell = g.cell(idx, scroll);
-            let id = 5_000_000 + idx as u64;
-            ui.capture(id, cell);
-            if ui.click(id, cell) || ui.key_pressed(Key::Enter) {
-                return Action::Apply(self.items[idx].path.clone());
+        if ui.scroll.abs() > 0.01 && !self.vis.is_empty() {
+            self.wheel_acc += ui.scroll;
+            let mut step = 0i64;
+            while self.wheel_acc >= WHEEL_STEP {
+                self.wheel_acc -= WHEEL_STEP;
+                step += 1;
+            }
+            while self.wheel_acc <= -WHEEL_STEP {
+                self.wheel_acc += WHEEL_STEP;
+                step -= 1;
+            }
+            if step != 0 {
+                let n = self.vis.len() as i64;
+                self.sel = (((self.sel as i64 + step) % n + n) % n) as usize;
+                self.needs_redraw = true;
+            }
+        }
+
+        self.hover = None;
+        if !self.vis.is_empty() && self.x_pos.len() == self.vis.len() {
+            for i in 0..self.vis.len() {
+                if i.abs_diff(self.sel) >= g.p.visible {
+                    continue;
+                }
+                let card = g.card(self.x_pos[i], self.w_pos[i]);
+                if card.contains(ui.pointer) {
+                    self.hover = Some(i);
+                    break;
+                }
+            }
+        }
+
+        if ui.pressed() && !g.panel.contains(ui.pointer) && self.hover.is_none() {
+            log::info!("picker interact action=Close (outside click)");
+            return Action::Close;
+        }
+
+        if let Some(i) = self.hover {
+            let card = g.card(self.x_pos[i], self.w_pos[i]);
+            let id = 5_000_000 + i as u64;
+            ui.capture(id, card);
+            if ui.click(id, card) {
+                if i == self.sel {
+                    if let Some(&item) = self.vis.get(i) {
+                        return Action::Apply(self.items[item].path.clone());
+                    }
+                } else {
+                    self.sel = i;
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        if ui.key_pressed(Key::Enter) || field_ev == FieldEvent::Submitted {
+            if let Some(&item) = self.vis.get(self.sel) {
+                log::info!("picker interact action=Apply item={item}");
+                return Action::Apply(self.items[item].path.clone());
             }
         }
         Action::None
@@ -389,14 +618,67 @@ impl Picker {
             return;
         }
         let op = self.opacity;
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let (vw, vh) = (self.size.0 as f32, self.size.1 as f32);
+        let g = self.geom();
+
         list.fill_rect(
-            Rect::new(0.0, 0.0, w, h),
-            Color::new(0.0, 0.0, 0.0, 0.55 * op),
+            Rect::new(0.0, 0.0, vw, vh),
+            Color::new(0.0, 0.0, 0.0, 0.35 * op),
             0.0,
         );
 
-        let g = self.geom(theme.padding);
+        if !self.vis.is_empty() && self.x_pos.len() == self.vis.len() {
+            let shear = g.p.skew;
+            let s = self.scale;
+            let cx = vw * 0.5;
+            let strip_cy = g.strip_y + g.p.h * 0.5;
+            list.set_scissor(Some(
+                Rect::new(0.0, g.strip_y - 6.0, vw, g.p.h + 12.0).to_px(),
+            ));
+            for i in 0..self.vis.len() {
+                if i.abs_diff(self.sel) >= g.p.visible {
+                    continue;
+                }
+                let x = self.x_pos[i];
+                let cw = self.w_pos[i];
+                if x + cw + shear < -10.0 || x - shear > vw + 10.0 {
+                    continue;
+                }
+                let item = self.vis[i];
+                let hovered = self.hover == Some(i);
+                let expanded = i == self.sel;
+                let card = Rect::new(
+                    cx + (x - cx) * s,
+                    strip_cy - g.p.h * s * 0.5,
+                    cw * s,
+                    g.p.h * s,
+                );
+                list.fill_rect_shear(card, fade(theme.surface, op), g.p.radius, shear);
+                if let ThumbSlot::Ready(t) = &self.thumbs[item] {
+                    let uv = cover_uv(t.aspect, card.w, card.h);
+                    list.quad_shear(t.tex, card, uv, Color::WHITE.with_alpha(op), shear);
+                }
+                if !expanded {
+                    let dim = if hovered { 0.15 } else { 0.4 };
+                    list.fill_rect_shear(
+                        card,
+                        Color::new(0.0, 0.0, 0.0, dim * op),
+                        g.p.radius,
+                        shear,
+                    );
+                }
+                let (bw, bc) = if expanded {
+                    (2.5, theme.accent)
+                } else if hovered {
+                    (2.0, theme.accent.with_alpha(0.4))
+                } else {
+                    (1.0, Color::new(0.0, 0.0, 0.0, 0.6))
+                };
+                list.stroke_rect_shear(card, fade(bc, op), g.p.radius, bw, shear);
+            }
+            list.set_scissor(None);
+        }
+
         let center = g.panel.center();
         let pw = g.panel.w * self.scale;
         let ph = g.panel.h * self.scale;
@@ -408,67 +690,20 @@ impl Picker {
         };
         list.panel(
             panel,
-            fade(theme.background, op),
+            fade(theme.background.with_alpha(0.94), op),
             theme.radius,
             1.0,
             fade(theme.border, op),
             Some(shadow),
         );
-
-        list.set_scissor(Some(g.inner.to_px()));
-        let scroll = self.list.offset();
-        let content_h = g.content_h();
-        for idx in 0..self.items.len() {
-            let cell = g.cell(idx, scroll);
-            if cell.bottom() < g.inner.y || cell.y > g.inner.bottom() {
-                continue;
-            }
-            let hovered = self.hover == Some(idx);
-            let current = self.current == self.items[idx].path;
-            let bg = if hovered {
-                theme.surface_hover
-            } else {
-                theme.surface
-            };
-            list.fill_rect(cell, fade(bg, op), theme.radius_small);
-            match &self.thumbs[idx] {
-                ThumbSlot::Ready(t) => {
-                    let inner_cell = cell.shrink(Insets::uniform(4.0));
-                    let (dw, dh) = fit(inner_cell.size(), t.aspect);
-                    let dst = Rect::new(
-                        cell.center().x - dw * 0.5,
-                        cell.center().y - dh * 0.5,
-                        dw,
-                        dh,
-                    );
-                    list.quad(
-                        t.tex,
-                        dst,
-                        [0.0, 0.0, 1.0, 1.0],
-                        Color::WHITE.with_alpha(op),
-                    );
-                }
-                _ => {
-                    let ph = cell.shrink(Insets::uniform(6.0));
-                    list.fill_rect(ph, fade(theme.surface_active, op), theme.radius_small);
-                }
-            }
-            if hovered || current {
-                let (bw, bc) = if current {
-                    (3.0, theme.accent)
-                } else {
-                    (2.0, theme.accent.with_alpha(0.7))
-                };
-                list.stroke_rect(cell, fade(bc, op), theme.radius_small, bw);
-            }
+        if op > 0.95 {
+            self.field.paint(list, theme, g.field);
         }
-        list.set_scissor(None);
-        self.list
-            .paint_scrollbar(list, theme, g.inner, content_h);
     }
 
     /// Present one frame; returns false if the surface was lost (caller reconfigures).
     pub fn draw(&mut self, cmds: &[raven_gfx::DrawCmd]) -> Result<(), wgpu::SurfaceError> {
+        text::flush(&mut self.ui_renderer);
         let frame = self.surface.get_current_texture()?;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self
@@ -498,12 +733,15 @@ fn fade(c: Color, opacity: f32) -> Color {
     c.with_alpha(c.a * opacity)
 }
 
-fn fit(size: raven_core::geometry::Size, aspect: f32) -> (f32, f32) {
-    if size.w / size.h > aspect {
-        let h = size.h;
-        (h * aspect, h)
+/// UV window that fills the destination box by cropping the source
+/// (center-crop, like `background-size: cover`).
+fn cover_uv(aspect: f32, dw: f32, dh: f32) -> [f32; 4] {
+    let da = dw / dh.max(1.0);
+    if da > aspect {
+        let dv = (1.0 - aspect / da) * 0.5;
+        [0.0, dv, 1.0, 1.0 - dv]
     } else {
-        let w = size.w;
-        (w, w / aspect)
+        let du = (1.0 - da / aspect) * 0.5;
+        [du, 0.0, 1.0 - du, 1.0]
     }
 }

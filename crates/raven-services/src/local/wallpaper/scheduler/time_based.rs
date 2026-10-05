@@ -1,4 +1,4 @@
-use crate::wallpaper::config::TimeBasedWallpapers;
+use crate::local::wallpaper::config::TimeBasedWallpapers;
 use chrono::{Local, Timelike};
 use std::path::PathBuf;
 use std::time::Duration;

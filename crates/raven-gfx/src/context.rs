@@ -27,9 +27,10 @@ pub struct GfxContext {
 
 impl GfxContext {
     /// A wgpu instance with the primary backends (needed before any surface).
+    /// GL is included so WSLg's EGL → D3D12 path can outperform software Vulkan.
     pub fn new_instance() -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::empty(),
             ..Default::default()
         })
@@ -60,20 +61,50 @@ impl GfxContext {
         surface: &wgpu::Surface,
         power: wgpu::PowerPreference,
     ) -> Result<Arc<Self>, GfxError> {
-        let adapter = pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: power,
-                compatible_surface: Some(surface),
-                force_fallback_adapter: false,
-            },
-        ))
-        .ok_or(GfxError::NoAdapter)?;
+        for candidate in instance.enumerate_adapters(wgpu::Backends::all()) {
+            let info = candidate.get_info();
+            log::info!(
+                "gpu available: {} ({:?}, {:?})",
+                info.name,
+                info.backend,
+                info.device_type
+            );
+        }
+        let mut forced: Option<wgpu::Adapter> = None;
+        if let Ok(want) = std::env::var("RAVEN_GPU") {
+            let want = want.to_lowercase();
+            for candidate in instance.enumerate_adapters(wgpu::Backends::all()) {
+                let info = candidate.get_info();
+                let hay = format!("{} {:?}", info.name, info.backend).to_lowercase();
+                if hay.contains(&want) {
+                    log::info!("gpu override RAVEN_GPU={want} -> {}", info.name);
+                    forced = Some(candidate);
+                    break;
+                }
+            }
+            if forced.is_none() {
+                log::warn!("gpu override RAVEN_GPU={want} matched no adapter");
+            }
+        }
+        let adapter = match forced {
+            Some(a) => a,
+            None => pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: power,
+                    compatible_surface: Some(surface),
+                    force_fallback_adapter: false,
+                },
+            ))
+            .ok_or(GfxError::NoAdapter)?,
+        };
+        let picked = adapter.get_info();
+        log::info!("gpu using: {} ({:?})", picked.name, picked.backend);
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("raven device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: adapter.limits(),
                 memory_hints: Default::default(),
             },
             None,
