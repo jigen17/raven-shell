@@ -102,7 +102,7 @@ fn maps() -> Vec<Map> {
         .collect()
 }
 
-fn find<'a>(ms: &'a [Map], addr: u64) -> Option<&'a Map> {
+fn find(ms: &[Map], addr: u64) -> Option<&Map> {
     ms.iter().find(|m| addr >= m.start && addr < m.end)
 }
 
@@ -171,8 +171,8 @@ fn probe(pid: u32) -> String {
         if let Ok(sp) = u64::from_str_radix(sp_field.trim_start_matches("0x"), 16) {
             if let Some(words) = read_bytes(sp, 4096, &ms) {
                 let mut seen: Vec<String> = Vec::new();
-                for chunk in words.chunks_exact(8) {
-                    let addr = u64::from_ne_bytes(chunk.try_into().unwrap());
+                for chunk in words.as_chunks::<8>().0 {
+                    let addr = u64::from_ne_bytes(*chunk);
                     if let Some(m) = find(&ms, addr) {
                         if m.executable && !m.name.is_empty() {
                             let short = m.name.rsplit('/').next().unwrap_or(&m.name);

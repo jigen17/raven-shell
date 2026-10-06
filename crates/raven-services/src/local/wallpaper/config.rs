@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Wallpaper fill mode (how image fits the screen).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ pub struct WallpaperConfig {
 }
 
 /// Expand a leading `~/` against the home directory; anything else passes through.
-pub fn expand_tilde(path: &PathBuf) -> PathBuf {
+pub fn expand_tilde(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if s == "~" {
         if let Some(home) = dirs::home_dir() {
@@ -132,7 +132,7 @@ pub fn expand_tilde(path: &PathBuf) -> PathBuf {
             return home.join(rest);
         }
     }
-    path.clone()
+    path.to_path_buf()
 }
 
 impl Default for WallpaperConfig {

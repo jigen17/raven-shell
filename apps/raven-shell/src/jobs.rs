@@ -173,11 +173,14 @@ impl Workers {
 const ART_MAX: u32 = 512;
 
 /// Resolve an `mpris:artUrl` to decoded pixels: local path (or `file://`)
-/// straight through, http(s) fetched once into the art cache first.
+/// straight through, `data:` URLs decoded from base64, http(s) fetched once
+/// into the art cache first.
 fn art_image(url: &str) -> Result<DecodedImage, String> {
     let path = if let Some(rest) = url.strip_prefix("file://") {
         // players percent-encode spaces in file URLs; that's the common case
         PathBuf::from(rest.replace("%20", " "))
+    } else if let Some(rest) = url.strip_prefix("data:") {
+        data_url_file(rest)?
     } else if url.starts_with("http://") || url.starts_with("https://") {
         fetch_http(url)?
     } else {
@@ -187,21 +190,20 @@ fn art_image(url: &str) -> Result<DecodedImage, String> {
 }
 
 /// One cached fetch per URL: `~/.cache/raven/art/<hash>.img`, downloaded
-/// with curl (already on every desktop) into a `.part` and renamed, so a
-/// failed download never poisons the cache.
+/// with curl into a `.part` and renamed, so a failed download never poisons
+/// the cache. `-f` refuses HTTP errors — several CDNs answer 404 with a
+/// real image body (ytimg's placeholder JPEG), which would otherwise be
+/// cached and shown as the track's cover. The `v2-` salt skips entries
+/// written by builds that fetched without `-f`.
 fn fetch_http(url: &str) -> Result<PathBuf, String> {
-    let dir = dirs::cache_dir()
-        .ok_or("no cache dir")?
-        .join("raven")
-        .join("art");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("{:x}.img", hash(url)));
+    let dir = art_cache_dir()?;
+    let file = dir.join(format!("{:x}.img", hash(&format!("v2-{url}"))));
     if file.is_file() {
         return Ok(file);
     }
-    let tmp = dir.join(format!("{:x}.part", hash(url)));
+    let tmp = dir.join(format!("{:x}.part", hash(&format!("v2-{url}"))));
     let status = std::process::Command::new("curl")
-        .args(["-sL", "--max-time", "8", "-o"])
+        .args(["-sfL", "--max-time", "8", "-A", "raven/0.1", "-o"])
         .arg(&tmp)
         .arg(url)
         .status()
@@ -212,6 +214,67 @@ fn fetch_http(url: &str) -> Result<PathBuf, String> {
     }
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)
+}
+
+/// `data:[<mime>][;base64],<payload>` (as browsers hand out for embedded
+/// art) → the same cache, then decoded like any other file.
+fn data_url_file(rest: &str) -> Result<PathBuf, String> {
+    let (meta, payload) = rest.split_once(',').ok_or("malformed data url")?;
+    if !meta.ends_with(";base64") {
+        return Err("unsupported non-base64 data url".into());
+    }
+    let bytes = base64_decode(payload).ok_or("bad base64 payload")?;
+    if bytes.is_empty() {
+        return Err("empty data url".into());
+    }
+    let dir = art_cache_dir()?;
+    let file = dir.join(format!("{:x}.img", hash(rest)));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let tmp = dir.join(format!("{:x}.part", hash(rest)));
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+fn art_cache_dir() -> Result<PathBuf, String> {
+    let dir = dirs::cache_dir()
+        .ok_or("no cache dir")?
+        .join("raven")
+        .join("art");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Minimal standard base64 (data URLs never wrap lines; padding optional).
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '=' {
+            break;
+        }
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '+' => 62,
+            '/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn hash(s: &str) -> u64 {

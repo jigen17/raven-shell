@@ -6,7 +6,7 @@ pub mod text;
 pub mod theme;
 pub mod widgets;
 
-pub use theme::Theme;
+pub use theme::{Style, Theme};
 pub use widgets::button::{icon_button_bg, Button};
 pub use widgets::list::List;
 pub use widgets::progress::ProgressBar;

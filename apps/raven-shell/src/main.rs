@@ -24,13 +24,13 @@ use calloop_wayland_source::WaylandSource;
 use jobs::{Done, Job, Workers};
 use media::{Action as MediaAction, MediaPanel};
 use picker::{Action, Picker};
-use raven_config::{Config, ConfigWatch, ThemePatch};
+use raven_config::{Config, ConfigWatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
 use raven_services::dbus::mpris::{self, PlayerInfo};
 use raven_services::{WallpaperConfig, WallpaperService};
-use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Theme, Ui};
+use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
 use raven_wayland::panel::LayerOpts;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -77,9 +77,23 @@ enum AppEvent {
     Config(Config),
 }
 
-/// The dark default with the user's `[theme]` overrides applied.
-fn theme_from(patch: &ThemePatch) -> Theme {
-    let mut t = Theme::dark();
+/// The configured `style` preset with the user's `[theme]` overrides
+/// applied on top; an unknown style warns and falls back to the default.
+fn theme_from(config: &Config) -> Theme {
+    let mut t = match config.style.as_deref() {
+        Some(name) => match Style::parse(name) {
+            Some(Style::Material) => Theme::material(),
+            Some(Style::Nothing) => Theme::nothing(),
+            Some(Style::OneUi) => Theme::oneui(),
+            Some(Style::Default) => Theme::dark(),
+            None => {
+                log::warn!("unknown style {name:?} (default|material|nothing|oneui)");
+                Theme::dark()
+            }
+        },
+        None => Theme::dark(),
+    };
+    let patch = &config.theme;
     if let Some(v) = patch.background {
         t.background = v;
     }
@@ -173,6 +187,10 @@ struct Shell {
     media_art: Option<(u64, raven_decode::DecodedImage)>,
     media_art_loading: Option<u64>,
     media_art_failed: Option<u64>,
+    /// Identity of the current track (bus + title + album): art survives
+    /// Firefox clearing and re-fetching `artUrl` on every metadata refresh
+    /// and is only dropped when the track itself actually moves on.
+    media_track: u64,
     /// Decode workers: results come back through the wake socket source.
     workers: Workers,
     /// Ordering for wallpaper jobs: only results newer than
@@ -339,7 +357,7 @@ fn run() {
         pointer: None,
         service,
         wallpaper,
-        theme: theme_from(&config.theme),
+        theme: theme_from(&config),
         ui: Ui::new(),
         input: InputState::new(),
         pending: Vec::new(),
@@ -354,6 +372,7 @@ fn run() {
         media_art: None,
         media_art_loading: None,
         media_art_failed: None,
+        media_track: 0,
         workers,
         wall_seq: 0,
         wall_applied_seq: 0,
@@ -474,8 +493,8 @@ impl Shell {
                     self.warmup_in_flight = self.warmup_in_flight.saturating_sub(1);
                 }
                 Done::Art { key, result } => {
-                    if Some(key) != self.media_art_loading || key != self.media_art_key {
-                        continue; // the track changed while this was fetching
+                    if Some(key) != self.media_art_loading {
+                        continue; // a newer fetch or a track switch owns it
                     }
                     self.media_art_loading = None;
                     match result {
@@ -487,7 +506,7 @@ impl Shell {
                         }
                         Err(e) => {
                             self.media_art_failed = Some(key);
-                            log::debug!("media art fetch: {e}");
+                            log::warn!("media art fetch: {e}");
                         }
                     }
                 }
@@ -544,7 +563,7 @@ impl Shell {
     fn apply_config(&mut self, cfg: Config) {
         log::info!("config reloaded");
         self.config = cfg;
-        self.theme = theme_from(&self.config.theme);
+        self.theme = theme_from(&self.config);
         if let Some(p) = self.picker.as_mut() {
             p.apply_theme(&self.theme);
         }
@@ -606,7 +625,10 @@ impl Shell {
             }
             if let Some(m) = self.media.as_mut() {
                 m.apply_theme(&self.theme);
-                m.expect_art(self.media_art_key);
+                // expect the cover we actually hold, even if artUrl flapped
+                // to empty between the last poll and this open
+                let want = self.media_art.as_ref().map_or(self.media_art_key, |(k, _)| *k);
+                m.expect_art(want);
                 if let Some((key, img)) = &self.media_art {
                     m.sync_art(*key, img);
                 }
@@ -674,7 +696,14 @@ impl Shell {
         }
         self.media_force_poll = false;
         self.media_polled = Instant::now();
-        let next = mpris::snapshot();
+        let next = match mpris::snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                // a stalled player or a bus hiccup must not empty the card
+                log::warn!("mpris poll: {e} — keeping last state");
+                return;
+            }
+        };
         if next == self.media_state {
             return;
         }
@@ -687,7 +716,10 @@ impl Shell {
                 "mpris: {}",
                 next.as_ref().map_or_else(
                     || "no player".to_string(),
-                    |p| format!("{} — {} ({})", p.identity, p.title, p.status)
+                    |p| {
+                        let art = short(&p.art_url, 90);
+                        format!("{} — {} ({}) art={}", p.identity, p.title, p.status, art)
+                    }
                 )
             );
         }
@@ -698,25 +730,47 @@ impl Shell {
         self.sync_art_request();
     }
 
-    /// Point the panel at the current track's art: clear a cover from
-    /// another track, drop stale decoded pixels, and submit a fetch when
-    /// this one hasn't been tried yet.
+    /// Point the panel at the current track's art. Track identity (bus +
+    /// title + album) gates the clears: a cover is dropped only when the
+    /// track itself moves on, so Firefox blanking `artUrl` on every
+    /// metadata refresh leaves the cover standing. Fetches stay keyed by
+    /// url, so the same cover never loads twice.
     fn sync_art_request(&mut self) {
-        let key = self
-            .media_state
-            .as_ref()
-            .map(|p| if p.art_url.is_empty() { 0 } else { hash64(&p.art_url) })
-            .unwrap_or(0);
+        let (track, key) = match &self.media_state {
+            Some(p) => {
+                let key = if p.art_url.is_empty() {
+                    0
+                } else {
+                    hash64(&p.art_url)
+                };
+                let track = hash64(&format!("{}\u{0}{}\u{0}{}", p.bus_name, p.title, p.album));
+                (track, key)
+            }
+            None => (0, 0),
+        };
+        let track_changed = track != self.media_track;
+        self.media_track = track;
+        if track_changed {
+            // the old track's cover, failure mark and in-flight fetch all
+            // go — unless they are exactly what this new track wants
+            if self.media_art.as_ref().is_some_and(|(k, _)| *k != key) {
+                self.media_art = None;
+            }
+            if self.media_art_failed.is_some_and(|f| f != key) {
+                self.media_art_failed = None;
+            }
+            if self.media_art_loading.is_some_and(|l| l != key) {
+                self.media_art_loading = None;
+            }
+        }
+        // art url empty on an otherwise unchanged track (the flap): keep
+        // showing what we have instead of wiping the card every refresh
+        if track_changed || key != 0 {
+            if let Some(m) = self.media.as_mut() {
+                m.expect_art(key);
+            }
+        }
         self.media_art_key = key;
-        if let Some(m) = self.media.as_mut() {
-            m.expect_art(key);
-        }
-        if self.media_art.as_ref().is_some_and(|(k, _)| *k != key) {
-            self.media_art = None;
-        }
-        if self.media_art_failed.is_some_and(|f| f != key) {
-            self.media_art_failed = None;
-        }
         if key == 0
             || self.media_art_loading == Some(key)
             || self.media_art_failed == Some(key)
@@ -1030,6 +1084,15 @@ fn hash64(s: &str) -> u64 {
     h.finish()
 }
 
+/// One-line log truncation by chars, keeping multi-byte text intact.
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}…")
+}
+
 fn to_ui(e: InputEvent, pointer: Point) -> Option<UiEvent> {
     Some(match e {
         InputEvent::PointerMove { x, y } => UiEvent::PointerMove(Point::new(x, y)),
@@ -1103,8 +1166,12 @@ impl CompositorHandler for Shell {
             if self.wallpaper.on_frame() {
                 self.exit = true;
             }
-        } else if let Some(p) = self.picker.as_mut() {
-            if p.layer.wl_surface() == surface {
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.layer.wl_surface() == surface)
+        {
+            if let Some(p) = self.picker.as_mut() {
                 p.on_frame();
                 if p.is_visible() && p.needs_redraw && p.configured {
                     let mut list = DrawList::default();
@@ -1132,8 +1199,12 @@ impl CompositorHandler for Shell {
                     }
                 }
             }
-        } else if let Some(m) = self.media.as_mut() {
-            if m.layer.wl_surface() == surface {
+        } else if self
+            .media
+            .as_ref()
+            .is_some_and(|m| m.layer.wl_surface() == surface)
+        {
+            if let Some(m) = self.media.as_mut() {
                 m.on_frame();
                 if m.is_visible() && m.needs_redraw && m.configured {
                     let mut list = DrawList::default();
@@ -1199,16 +1270,20 @@ impl LayerShellHandler for Shell {
         if self.wallpaper.wl_surface() == layer.wl_surface() {
             log::info!("wallpaper surface closed by compositor, exiting");
             self.exit = true;
-        } else if let Some(p) = &self.picker {
-            if p.layer.wl_surface() == layer.wl_surface() {
-                log::info!("picker surface closed by compositor");
-                self.picker = None;
-            }
-        } else if let Some(m) = &self.media {
-            if m.layer.wl_surface() == layer.wl_surface() {
-                log::info!("media surface closed by compositor");
-                self.media = None;
-            }
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.layer.wl_surface() == layer.wl_surface())
+        {
+            log::info!("picker surface closed by compositor");
+            self.picker = None;
+        } else if self
+            .media
+            .as_ref()
+            .is_some_and(|m| m.layer.wl_surface() == layer.wl_surface())
+        {
+            log::info!("media surface closed by compositor");
+            self.media = None;
         }
     }
 

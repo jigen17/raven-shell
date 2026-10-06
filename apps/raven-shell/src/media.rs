@@ -12,6 +12,7 @@
 //! small, so surface-local coordinates aren't screen coordinates — and
 //! everything runs from the keyboard plus `raven media`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use raven_core::anim::Tween;
@@ -20,7 +21,7 @@ use raven_core::geometry::Rect;
 use raven_decode::DecodedImage;
 use raven_gfx::{upload_rgba, DrawList, GfxContext, TextureId, UiRenderer};
 use raven_services::dbus::mpris::PlayerInfo;
-use raven_ui::{text, Key, ProgressBar, Theme, Ui};
+use raven_ui::{text, Key, ProgressBar, Style, Theme, Ui};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
@@ -338,18 +339,41 @@ impl MediaPanel {
             self.draw_empty(list, theme);
             return;
         };
+        let style = theme.style;
 
         let pad = 24.0;
         let art_side = (vh - pad * 2.0).min(240.0);
         let art = Rect::new(pad, pad, art_side, art_side);
+        // corner treatment per style: M3 squircle, Nothing sharp, One UI round
+        let art_r = match style {
+            Style::Material => 20.0,
+            Style::Nothing => 0.0,
+            Style::OneUi => 26.0,
+            Style::Default => theme.radius_small,
+        };
         match &self.art {
             Some(a) => {
                 let uv = cover_uv(a.aspect, art.w, art.h);
                 list.quad(a.tex, art, uv, Color::WHITE);
             }
-            None => list.fill_rect(art, theme.surface, theme.radius_small),
+            None => {
+                // no cover (yet): a music note reads as "nothing to show",
+                // where a bare dark box looks like a rendering failure
+                list.fill_rect(art, theme.surface, art_r);
+                let note = "\u{266A}";
+                let px = art.w * 0.42;
+                let nw = text::width(note, px);
+                text::draw(
+                    list,
+                    note,
+                    art.x + (art.w - nw) * 0.5,
+                    art.y + (art.h - px) * 0.55,
+                    px,
+                    theme.text_dim,
+                );
+            }
         }
-        list.stroke_rect(art, theme.border, theme.radius_small, 1.0);
+        list.stroke_rect(art, theme.border, art_r, 1.0);
 
         let tx = art.x + art.w + 28.0;
         let tw = (vw - tx - pad).max(80.0);
@@ -357,18 +381,18 @@ impl MediaPanel {
         let fsm = self.font_small;
 
         let mut y = pad + 4.0;
-        text::draw(list, &p.identity, tx, y, fsm, theme.text_dim);
+        text::draw(list, &caps(style, &p.identity), tx, y, fsm, theme.text_dim);
         y += fsm + 10.0;
         let title = if p.title.is_empty() {
             "Unknown track"
         } else {
             p.title.as_str()
         };
-        text::draw(list, title, tx, y, fs, theme.text);
+        text::draw(list, &caps(style, title), tx, y, fs, theme.text);
         y += fs + 8.0;
         let sub = subtitle(p);
         if !sub.is_empty() {
-            text::draw(list, &sub, tx, y, fsm, theme.text_dim);
+            text::draw(list, &caps(style, &sub), tx, y, fsm, theme.text_dim);
         }
 
         let value = if p.length_us > 0 {
@@ -376,7 +400,20 @@ impl MediaPanel {
         } else {
             0.0
         };
-        ProgressBar::new(value).paint(list, theme, Rect::new(tx, 144.0, tw, 8.0));
+        match style {
+            // Nothing trades the bar for a dot-matrix row (filled = played)
+            Style::Nothing => dot_progress(list, theme, Rect::new(tx, 144.0, tw, 10.0), value),
+            _ => {
+                let (bar_h, rect_h) = match style {
+                    Style::Material => (10.0, 10.0),
+                    Style::OneUi => (12.0, 12.0),
+                    _ => (6.0, 8.0),
+                };
+                let mut bar = ProgressBar::new(value);
+                bar.height = bar_h;
+                bar.paint(list, theme, Rect::new(tx, 144.0, tw, rect_h));
+            }
+        }
         text::draw(
             list,
             &format!("{} / {}", fmt_us(p.position_us), fmt_us(p.length_us)),
@@ -387,17 +424,27 @@ impl MediaPanel {
         );
 
         let bottom = vh - pad - fsm;
-        let status_color = if p.status == "Playing" {
-            theme.accent
-        } else {
-            theme.text_dim
-        };
-        text::draw(list, &p.status, tx, bottom, fsm, status_color);
+        let playing = p.status == "Playing";
+        let status = caps(style, &p.status);
+        let status_color = if playing { theme.accent } else { theme.text_dim };
+        if matches!(style, Style::Material | Style::OneUi) {
+            // M3 / One UI status chip: a pill behind the status word
+            let sw = text::width(&status, fsm);
+            let ch = fsm + 14.0;
+            let bg = if playing {
+                fade(theme.accent, 0.16)
+            } else {
+                theme.surface_active
+            };
+            list.fill_rect(Rect::new(tx - 10.0, bottom - 7.0, sw + 22.0, ch), bg, ch * 0.5);
+        }
+        text::draw(list, &status, tx, bottom, fsm, status_color);
         const HINTS: &str = "space play/pause    n next    p prev    esc close";
-        let hw = text::width(HINTS, fsm);
+        let hints = caps(style, HINTS);
+        let hw = text::width(&hints, fsm);
         text::draw(
             list,
-            HINTS,
+            &hints,
             (vw - pad - hw).max(tx),
             bottom,
             fsm,
@@ -407,21 +454,24 @@ impl MediaPanel {
 
     fn draw_empty(&self, list: &mut DrawList, theme: &Theme) {
         let (vw, vh) = (self.size.0 as f32, self.size.1 as f32);
-        let msg = "No MPRIS player on the session bus";
-        let w = text::width(msg, self.font_px);
+        let msg = caps(theme.style, "No MPRIS player on the session bus");
+        let w = text::width(&msg, self.font_px);
         text::draw(
             list,
-            msg,
+            &msg,
             (vw - w) * 0.5,
             vh * 0.5 - self.font_px - 8.0,
             self.font_px,
             theme.text_dim,
         );
-        let hint = "start a player (vlc, mpv, spotify) and it shows up here";
-        let hw = text::width(hint, self.font_small);
+        let hint = caps(
+            theme.style,
+            "start a player (vlc, mpv, spotify) and it shows up here",
+        );
+        let hw = text::width(&hint, self.font_small);
         text::draw(
             list,
-            hint,
+            &hint,
             (vw - hw) * 0.5,
             vh * 0.5 + 8.0,
             self.font_small,
@@ -470,6 +520,29 @@ fn subtitle(p: &PlayerInfo) -> String {
         (false, true) => artists,
         (true, false) => p.album.clone(),
         (true, true) => String::new(),
+    }
+}
+
+/// Nothing OS renders its chrome in caps; other styles pass text through.
+fn caps(style: Style, s: &str) -> Cow<'_, str> {
+    if style == Style::Nothing {
+        Cow::Owned(s.to_uppercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Nothing OS progress: a dot-matrix row (filled = played) instead of a bar.
+fn dot_progress(list: &mut DrawList, theme: &Theme, rect: Rect, value: f32) {
+    let d = (rect.h - 2.0).min(8.0);
+    let step = 14.0;
+    let count = ((rect.w / step).floor() as usize).max(1);
+    let filled = (value * count as f32).round() as usize;
+    let y = rect.y + (rect.h - d) * 0.5;
+    for i in 0..count {
+        let x = rect.x + i as f32 * step;
+        let c = if i < filled { theme.text } else { theme.surface_active };
+        list.fill_rect(Rect::new(x, y, d, d), c, d * 0.5);
     }
 }
 

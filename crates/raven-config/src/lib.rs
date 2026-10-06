@@ -17,6 +17,10 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Look preset: `default`, `material`, `nothing` or `oneui` (aliases
+    /// like `material-you` / `one-ui` also work). Unknown names fall back
+    /// to the default with a warning; `[theme]` overrides apply on top.
+    pub style: Option<String>,
     pub theme: ThemePatch,
 }
 
@@ -152,6 +156,14 @@ mod tests {
         let cfg: Config = toml::from_str("").unwrap();
         assert!(cfg.theme.accent.is_none());
         assert!(cfg.theme.font_size.is_none());
+        assert!(cfg.style.is_none());
+    }
+
+    #[test]
+    fn style_key_parses() {
+        let cfg: Config = toml::from_str("style = \"nothing\"").unwrap();
+        assert_eq!(cfg.style.as_deref(), Some("nothing"));
+        assert!(cfg.theme.accent.is_none());
     }
 
     #[test]

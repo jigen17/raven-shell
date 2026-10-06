@@ -2,6 +2,7 @@
 //! quads, rendered in batched instanced draws. Top-left pixel coordinates.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -15,6 +16,14 @@ const INSTANCE_ALIGN: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(u32);
+
+impl TextureId {
+    /// Slot every `UiRenderer` reserves for the shared text atlas. The
+    /// glyph atlas is process-global while texture ids are per-renderer —
+    /// pinning it to the same slot everywhere means a draw command is
+    /// valid on any surface that flushes before rendering (which all do).
+    pub const SHARED: TextureId = TextureId(0);
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -58,6 +67,41 @@ pub struct DrawList {
     pub cmds: Vec<DrawCmd>,
 }
 
+/// Shared shape of every rect command — named fields instead of a stack
+/// of positional floats at each call site, mirroring the GPU instance.
+struct RectShape {
+    fill: Color,
+    radius: f32,
+    border: f32,
+    stroke: Color,
+    shadow: Option<Shadow>,
+    shear: f32,
+}
+
+impl RectShape {
+    fn filled(fill: Color, radius: f32, shear: f32) -> Self {
+        Self {
+            fill,
+            radius,
+            border: 0.0,
+            stroke: Color::TRANSPARENT,
+            shadow: None,
+            shear,
+        }
+    }
+
+    fn stroked(stroke: Color, radius: f32, border: f32, shear: f32) -> Self {
+        Self {
+            fill: Color::TRANSPARENT,
+            radius,
+            border,
+            stroke,
+            shadow: None,
+            shear,
+        }
+    }
+}
+
 impl DrawList {
     pub fn clear(&mut self) {
         self.cmds.clear();
@@ -72,15 +116,15 @@ impl DrawList {
     }
 
     pub fn fill_rect(&mut self, r: Rect, color: Color, radius: f32) {
-        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None, 0.0);
+        self.push_rect(r, RectShape::filled(color, radius, 0.0));
     }
 
     pub fn fill_rect_shear(&mut self, r: Rect, color: Color, radius: f32, shear: f32) {
-        self.push_rect(r, color, radius, 0.0, color.with_alpha(0.0), None, shear);
+        self.push_rect(r, RectShape::filled(color, radius, shear));
     }
 
     pub fn stroke_rect(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
-        self.push_rect(r, Color::TRANSPARENT, radius, width, color, None, 0.0);
+        self.push_rect(r, RectShape::stroked(color, radius, width, 0.0));
     }
 
     pub fn stroke_rect_shear(
@@ -91,7 +135,7 @@ impl DrawList {
         width: f32,
         shear: f32,
     ) {
-        self.push_rect(r, Color::TRANSPARENT, radius, width, color, None, shear);
+        self.push_rect(r, RectShape::stroked(color, radius, width, shear));
     }
 
     pub fn panel(
@@ -103,47 +147,40 @@ impl DrawList {
         border_color: Color,
         shadow: Option<Shadow>,
     ) {
-        self.push_rect(r, fill, radius, border_width, border_color, shadow, 0.0);
+        self.push_rect(
+            r,
+            RectShape {
+                fill,
+                radius,
+                border: border_width,
+                stroke: border_color,
+                shadow,
+                shear: 0.0,
+            },
+        );
     }
 
-    pub fn panel_shear(
-        &mut self,
-        r: Rect,
-        fill: Color,
-        radius: f32,
-        border_width: f32,
-        border_color: Color,
-        shadow: Option<Shadow>,
-        shear: f32,
-    ) {
-        self.push_rect(r, fill, radius, border_width, border_color, shadow, shear);
-    }
-
-    fn push_rect(
-        &mut self,
-        r: Rect,
-        fill: Color,
-        radius: f32,
-        border: f32,
-        stroke: Color,
-        shadow: Option<Shadow>,
-        shear: f32,
-    ) {
-        let (shadow_rgba, misc) = match shadow {
+    fn push_rect(&mut self, r: Rect, shape: RectShape) {
+        let (shadow_rgba, misc) = match shape.shadow {
             Some(s) => {
                 let lin = s.color.to_linear();
                 (
                     [lin[0], lin[1], lin[2], lin[3]],
-                    [s.offset[0], s.offset[1], shear, 0.0],
+                    [s.offset[0], s.offset[1], shape.shear, 0.0],
                 )
             }
-            None => ([0.0; 4], [0.0, 0.0, shear, 0.0]),
+            None => ([0.0; 4], [0.0, 0.0, shape.shear, 0.0]),
         };
         self.cmds.push(DrawCmd::Rect(RectInstance {
             rect: [r.x, r.y, r.w, r.h],
-            style: [radius, border, 1.0, shadow.map(|s| s.blur).unwrap_or(0.0)],
-            fill: fill.to_linear(),
-            stroke: stroke.to_linear(),
+            style: [
+                shape.radius,
+                shape.border,
+                1.0,
+                shape.shadow.map(|s| s.blur).unwrap_or(0.0),
+            ],
+            fill: shape.fill.to_linear(),
+            stroke: shape.stroke.to_linear(),
             shadow: shadow_rgba,
             misc,
         }));
@@ -203,10 +240,15 @@ pub struct UiRenderer {
     texture_layout: wgpu::BindGroupLayout,
     textures: HashMap<TextureId, TexSlot>,
     next_tex: u32,
+    /// Stable per-renderer identity (the shared atlas tracks which
+    /// renderers have received a given atlas version).
+    rid: u64,
     instances: wgpu::Buffer,
     instance_capacity: u64,
     cursor: u64,
 }
+
+static NEXT_RID: AtomicU64 = AtomicU64::new(1);
 
 struct TexSlot {
     texture: Option<wgpu::Texture>,
@@ -377,11 +419,19 @@ impl UiRenderer {
             uniform_bind,
             texture_layout,
             textures: HashMap::new(),
-            next_tex: 0,
+            // id 0 is SHARED (the text atlas) — see TextureId::SHARED
+            next_tex: 1,
+            rid: NEXT_RID.fetch_add(1, Ordering::Relaxed),
             instances,
             instance_capacity,
             cursor: 0,
         }
+    }
+
+    /// This renderer's stable identity, for cross-renderer caches keyed
+    /// by renderer (the shared text atlas upload map).
+    pub fn rid(&self) -> u64 {
+        self.rid
     }
 
     pub fn register_texture(&mut self, view: &wgpu::TextureView) -> TextureId {
@@ -422,7 +472,7 @@ impl UiRenderer {
                     Some(slot) => slot
                         .texture
                         .as_ref()
-                        .map_or(true, |t| t.size().width != width || t.size().height != height),
+                        .is_none_or(|t| t.size().width != width || t.size().height != height),
                     None => true,
                 };
                 (existing, needs)
@@ -516,7 +566,7 @@ impl UiRenderer {
     }
 
     fn stage(&mut self, bytes: &[u8]) -> u64 {
-        let mut offset = (self.cursor + INSTANCE_ALIGN - 1) / INSTANCE_ALIGN * INSTANCE_ALIGN;
+        let mut offset = self.cursor.next_multiple_of(INSTANCE_ALIGN);
         if offset + bytes.len() as u64 > self.instance_capacity {
             self.instance_capacity = ((offset + bytes.len() as u64) * 2).max(64 * 1024);
             self.instances = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -604,7 +654,7 @@ impl UiRenderer {
                 Batch::Scissor(_) => 0,
             };
             if len > 0 {
-                cursor = (cursor + INSTANCE_ALIGN - 1) / INSTANCE_ALIGN * INSTANCE_ALIGN;
+                cursor = cursor.next_multiple_of(INSTANCE_ALIGN);
                 cursor += len;
             }
         }

@@ -197,7 +197,7 @@ impl Picker {
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
 
         let mut items = service.provider().list();
-        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        items.sort_by_key(|item| item.name.to_lowercase());
         // Thumbnails decode on worker threads; `take_pending_thumb` hands out
         // work and `on_thumb` receives results, so opening never blocks.
         let thumbs = items.iter().map(|_| ThumbSlot::Pending).collect();
@@ -267,7 +267,7 @@ impl Picker {
                 Some(p) => (0, (p as i64 - self.sel as i64).abs()),
                 None => (1, (i as i64 - anchor as i64).abs()),
             };
-            if best.map_or(true, |(b, _)| rank < b) {
+            if best.is_none_or(|(b, _)| rank < b) {
                 best = Some((rank, i));
             }
         }
@@ -570,7 +570,7 @@ impl Picker {
                 log::info!(
                     "picker sel -> {} item={}",
                     self.sel,
-                    self.vis.get(self.sel).map(|&i| i).unwrap_or(usize::MAX)
+                    self.vis.get(self.sel).copied().unwrap_or(usize::MAX)
                 );
                 self.needs_redraw = true;
             }

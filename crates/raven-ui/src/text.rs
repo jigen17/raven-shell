@@ -50,7 +50,11 @@ struct State {
     glyphs: HashMap<(char, u16), Glyph>,
     kerns: HashMap<(char, char, u16), f32>,
     tex: Option<TextureId>,
-    dirty: bool,
+    /// Bumped on every atlas mutation; `flush` re-uploads a renderer only
+    /// when it last saw an older version (multiple renderers share this
+    /// one atlas — see TextureId::SHARED).
+    version: u64,
+    uploaded: HashMap<u64, u64>,
     no_tex_logged: bool,
 }
 
@@ -70,7 +74,8 @@ impl State {
             glyphs: HashMap::new(),
             kerns: HashMap::new(),
             tex: None,
-            dirty: false,
+            version: 0,
+            uploaded: HashMap::new(),
             no_tex_logged: false,
         })
     }
@@ -98,7 +103,7 @@ impl State {
         match placed {
             Some((x, y)) => {
                 self.blit(x, y, w, h, &bitmap);
-                self.dirty = true;
+                self.version += 1;
                 let (aw, ah) = (self.atlas_w as f32, self.atlas_h as f32);
                 self.glyphs.insert(key, Glyph {
                     uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah],
@@ -169,7 +174,7 @@ impl State {
                 });
             }
         }
-        self.dirty = true;
+        self.version += 1;
         true
     }
 
@@ -232,7 +237,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<State>> = RefCell::new(None);
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static TRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -317,16 +322,25 @@ pub fn draw(list: &mut DrawList, text: &str, x: f32, y: f32, px: f32, color: Col
     });
 }
 
-/// Upload dirty atlas pixels (and build the texture on first use).
-/// Call once per frame before the UI pass renders.
+/// Upload the atlas to `renderer` when it holds an older version than the
+/// shared state. Every surface's renderer flushes before it renders, so
+/// each one converges on the current atlas at slot [`TextureId::SHARED`]
+/// without the others having to know about it. Call once per frame before
+/// the UI pass renders.
 pub fn flush(renderer: &mut UiRenderer) {
     with(|st| {
-        if !st.dirty {
+        if st.uploaded.get(&renderer.rid()) == Some(&st.version) {
             return;
         }
-        st.dirty = false;
-        let id = renderer.upsert_rgba(st.tex, "text atlas", st.atlas_w, st.atlas_h, &st.pixels);
+        let id = renderer.upsert_rgba(
+            Some(TextureId::SHARED),
+            "text atlas",
+            st.atlas_w,
+            st.atlas_h,
+            &st.pixels,
+        );
         st.tex = Some(id);
+        st.uploaded.insert(renderer.rid(), st.version);
         log::debug!(
             "text flush: atlas {}x{} uploaded (glyphs={}) id={:?}",
             st.atlas_w,

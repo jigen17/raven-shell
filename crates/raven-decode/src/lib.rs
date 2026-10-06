@@ -38,7 +38,7 @@ impl DecodedImage {
 /// Decode an image file to RGBA8.
 pub fn decode_path(path: impl AsRef<Path>) -> Result<DecodedImage, DecodeError> {
     let path = path.as_ref();
-    let img = image::open(path)
+    let img = open_any(path)
         .map_err(|source| DecodeError::Image {
             path: path.display().to_string(),
             source,
@@ -64,7 +64,7 @@ pub fn thumbnail_path(path: impl AsRef<Path>, max: u32) -> Result<DecodedImage, 
         return Ok(hit);
     }
     let started = Instant::now();
-    let img = image::open(path).map_err(|source| DecodeError::Image {
+    let img = open_any(path).map_err(|source| DecodeError::Image {
         path: path.display().to_string(),
         source,
     })?;
@@ -117,7 +117,7 @@ fn cache_file(src: &Path, max: u32) -> Option<std::path::PathBuf> {
 
 fn load_cached(src: &Path, max: u32) -> Option<DecodedImage> {
     let file = cache_file(src, max)?;
-    let img = image::open(&file).ok()?.to_rgba8();
+    let img = open_any(&file).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(DecodedImage {
         rgba: img.into_raw(),
@@ -151,8 +151,15 @@ fn store_cached(src: &Path, max: u32, img: &DecodedImage) {
     let _ = std::fs::rename(&tmp, &file);
 }
 
+/// Open by content sniffing: `image::open` trusts the path suffix and
+/// errors on unknown extensions — the art cache names files `.img`, and
+/// players hand over extensionless temp paths, so guess from the bytes.
+fn open_any(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+}
+
 fn flatten_over_black(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a < 255 {
             px[0] = (px[0] as u32 * a / 255) as u8;
