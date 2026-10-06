@@ -45,9 +45,9 @@ impl Wallpaper {
     ) -> Self {
         let surface = compositor.create_surface(qh);
         let opts = LayerOpts::fullscreen(Layer::Background, "raven-wallpaper");
-        let layer =
-            layer_shell.create_layer_surface(qh, surface, opts.layer, Some(opts.namespace), None);
-        opts.apply(&layer);
+        let layer = layer_shell.create_layer_surface(
+            qh, surface, opts.layer, Some(opts.namespace.as_str()), None,
+        );
         layer.commit();
         Self {
             layer,

@@ -10,16 +10,19 @@ mod picker;
 mod wallpaper;
 mod watchdog;
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+use calloop::channel::{channel, Event};
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::EventLoop;
 use calloop::{Interest, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use jobs::{Done, Job, Workers};
 use picker::{Action, Picker};
+use raven_config::{Config, ConfigWatch, ThemePatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
@@ -64,6 +67,69 @@ usage:
   raven quit                           stop the shell
 ";
 
+/// Everything that arrives off the main paths and funnels into the shell
+/// through one calloop channel — config reloads now, services later.
+enum AppEvent {
+    Config(Config),
+}
+
+/// The dark default with the user's `[theme]` overrides applied.
+fn theme_from(patch: &ThemePatch) -> Theme {
+    let mut t = Theme::dark();
+    if let Some(v) = patch.background {
+        t.background = v;
+    }
+    if let Some(v) = patch.surface {
+        t.surface = v;
+    }
+    if let Some(v) = patch.surface_hover {
+        t.surface_hover = v;
+    }
+    if let Some(v) = patch.surface_active {
+        t.surface_active = v;
+    }
+    if let Some(v) = patch.accent {
+        t.accent = v;
+    }
+    if let Some(v) = patch.text {
+        t.text = v;
+    }
+    if let Some(v) = patch.text_dim {
+        t.text_dim = v;
+    }
+    if let Some(v) = patch.border {
+        t.border = v;
+    }
+    if let Some(v) = patch.shadow_color {
+        t.shadow_color = v;
+    }
+    if let Some(v) = patch.radius {
+        t.radius = v;
+    }
+    if let Some(v) = patch.radius_small {
+        t.radius_small = v;
+    }
+    if let Some(v) = patch.gap {
+        t.gap = v;
+    }
+    if let Some(v) = patch.padding {
+        t.padding = v;
+    }
+    if let Some(v) = patch.shadow_blur {
+        t.shadow_blur = v;
+    }
+    if let Some(v) = patch.shadow_lift {
+        t.shadow_lift = v;
+    }
+    if let Some(v) = patch.font_size {
+        t.font_size = v;
+    }
+    if let Some(v) = patch.font_size_small {
+        t.font_size_small = v;
+    }
+    t
+}
+
 struct Shell {
     exit: bool,
     conn: Connection,
@@ -101,6 +167,16 @@ struct Shell {
     /// hand edits (e.g. `animation: "Random"`) apply live instead of being
     /// silently overwritten by the next save.
     wall_cfg_mtime: Option<SystemTime>,
+    /// The last loaded `config.toml`; replaced on every hot reload.
+    config: Config,
+    /// notify watcher for `config.toml` — kept alive here, never polled.
+    _config_watch: Option<ConfigWatch>,
+    /// Startup thumbnail bake queue: paths not yet in the on-disk cache,
+    /// drained in the background so the picker opens warm (skwd bakes its
+    /// thumbs offline; we bake them while the shell idles).
+    warmup: VecDeque<PathBuf>,
+    /// Warmup decodes on workers right now — shares the thumb budget.
+    warmup_in_flight: usize,
 }
 
 fn main() {
@@ -155,6 +231,32 @@ fn run() {
         )
         .expect("job wake source");
 
+    let config_path = raven_config::path();
+    let config = raven_config::load(&config_path).unwrap_or_else(|e| {
+        log::warn!("config: {e}");
+        Config::default()
+    });
+    let (app_tx, app_rx) = channel::<AppEvent>();
+    let config_watch = match raven_config::watch(&config_path, move |cfg| {
+        let _ = app_tx.send(AppEvent::Config(cfg));
+    }) {
+        Ok(w) => {
+            log::info!("config watching {}", config_path.display());
+            handle
+                .insert_source(app_rx, |ev, _, shell: &mut Shell| {
+                    if let Event::Msg(AppEvent::Config(cfg)) = ev {
+                        shell.apply_config(cfg);
+                    }
+                })
+                .expect("app event source");
+            Some(w)
+        }
+        Err(e) => {
+            log::warn!("config watch: {e}");
+            None
+        }
+    };
+
     let path = socket_path("raven.sock");
     let listener = match bind(&path) {
         Ok(l) => l,
@@ -191,6 +293,16 @@ fn run() {
         log::warn!("wallpaper config: {e}, using defaults");
         WallpaperService::with_config(Default::default())
     });
+    let warmup: VecDeque<PathBuf> = service
+        .provider()
+        .list()
+        .into_iter()
+        .map(|i| i.path)
+        .filter(|p| !raven_decode::is_cached(p, jobs::THUMB_MAX))
+        .collect();
+    if !warmup.is_empty() {
+        log::info!("thumbnail bake: {} not cached yet", warmup.len());
+    }
 
     let mut shell = Shell {
         exit: false,
@@ -205,7 +317,7 @@ fn run() {
         pointer: None,
         service,
         wallpaper,
-        theme: Theme::dark(),
+        theme: theme_from(&config.theme),
         ui: Ui::new(),
         input: InputState::new(),
         pending: Vec::new(),
@@ -218,6 +330,10 @@ fn run() {
         output_size: (0, 0),
         last_tick: Instant::now(),
         wall_cfg_mtime: None,
+        config,
+        _config_watch: config_watch,
+        warmup,
+        warmup_in_flight: 0,
     };
 
     watchdog::spawn();
@@ -319,6 +435,9 @@ impl Shell {
                         p.on_thumb(idx, result);
                     }
                 }
+                Done::Warmup => {
+                    self.warmup_in_flight = self.warmup_in_flight.saturating_sub(1);
+                }
             }
         }
     }
@@ -367,6 +486,17 @@ impl Shell {
         }
     }
 
+    /// Apply a reloaded `config.toml`: rebuild the theme, refresh an open
+    /// picker (font size and redraw); colors flow through `paint`'s argument.
+    fn apply_config(&mut self, cfg: Config) {
+        log::info!("config reloaded");
+        self.config = cfg;
+        self.theme = theme_from(&self.config.theme);
+        if let Some(p) = self.picker.as_mut() {
+            p.apply_theme(&self.theme);
+        }
+    }
+
     fn open_picker(&mut self) {
         if self.picker.is_none() {
             let surface = self.compositor.create_surface(&self.qh);
@@ -376,7 +506,7 @@ impl Shell {
                 &self.qh,
                 surface,
                 opts.layer,
-                Some(opts.namespace),
+                Some(opts.namespace.as_str()),
                 None,
             );
             opts.apply(&layer);
@@ -386,6 +516,7 @@ impl Shell {
             match Picker::create(&self.conn, layer, &self.service) {
                 Ok(mut p) => {
                     p.gen = gen;
+                    p.apply_theme(&self.theme);
                     self.picker = Some(p);
                 }
                 Err(e) => {
@@ -485,6 +616,38 @@ impl Shell {
             self.open_picker();
         }
 
+        // Top up thumbnail decodes on the workers (visible-first, a few in
+        // flight; results land through the wake socket). This runs before the
+        // visibility guard: the startup bake and the post-close backfill both
+        // flow while the picker is hidden. The bake shares the budget but
+        // always yields to the picker's own queue.
+        let mut thumb_jobs: Vec<(usize, PathBuf)> = Vec::new();
+        let mut warmup_jobs: Vec<PathBuf> = Vec::new();
+        let mut remaining = 4usize.saturating_sub(self.warmup_in_flight);
+        if let Some(p) = self.picker.as_mut() {
+            while self.warmup_in_flight + p.loading_count() < 4 {
+                match p.take_pending_thumb() {
+                    Some(t) => thumb_jobs.push(t),
+                    None => break,
+                }
+            }
+            remaining = 4usize.saturating_sub(self.warmup_in_flight + p.loading_count());
+        }
+        while warmup_jobs.len() < remaining {
+            match self.warmup.pop_front() {
+                Some(path) => warmup_jobs.push(path),
+                None => break,
+            }
+        }
+        self.warmup_in_flight += warmup_jobs.len();
+        let gen = self.picker_gen;
+        for (idx, path) in thumb_jobs {
+            self.workers.submit(Job::Thumbnail { gen, idx, path });
+        }
+        for path in warmup_jobs {
+            self.workers.submit(Job::Warmup { path });
+        }
+
         let visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         if !visible {
             self.pending.clear();
@@ -526,21 +689,6 @@ impl Shell {
             if let Some(p) = self.picker.as_mut() {
                 p.request_close();
             }
-        }
-
-        // Top up thumbnail decodes on the workers (a couple in flight).
-        let mut thumb_jobs: Vec<(usize, PathBuf)> = Vec::new();
-        if let Some(p) = self.picker.as_mut() {
-            while p.loading_count() < 2 {
-                match p.take_pending_thumb() {
-                    Some(t) => thumb_jobs.push(t),
-                    None => break,
-                }
-            }
-        }
-        let gen = self.picker_gen;
-        for (idx, path) in thumb_jobs {
-            self.workers.submit(Job::Thumbnail { gen, idx, path });
         }
 
         let Some(p) = self.picker.as_mut() else {

@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use raven_decode::DecodedImage;
 
+/// Longest thumbnail side — matches the picker card art.
+pub const THUMB_MAX: u32 = 640;
+
 /// One piece of slow work handed to a worker.
 pub enum Job {
     Wallpaper {
@@ -21,6 +24,11 @@ pub enum Job {
     Thumbnail {
         gen: u32,
         idx: usize,
+        path: PathBuf,
+    },
+    /// Bake the on-disk thumbnail cache at startup; the pixels are dropped,
+    /// the cache file is the point — the picker then opens on cache hits.
+    Warmup {
         path: PathBuf,
     },
 }
@@ -39,6 +47,8 @@ pub enum Done {
         idx: usize,
         result: Result<DecodedImage, String>,
     },
+    /// One bake finished — just releases its budget slot.
+    Warmup,
 }
 
 pub struct Workers {
@@ -66,7 +76,7 @@ impl Workers {
 
     /// Decode `job` on a fresh worker thread (decodes are short-lived; a pool
     /// would only add queue bookkeeping). Concurrency is capped by the caller
-    /// — at most a couple of thumbnails and a guarded wallpaper chain.
+    /// — a few thumbnails at a time and a guarded wallpaper chain.
     pub fn submit(&self, job: Job) {
         let done = Arc::clone(&self.done);
         let wake = Arc::clone(&self.wake);
@@ -99,11 +109,25 @@ impl Workers {
                     }
                 }
                 Job::Thumbnail { gen, idx, path } => {
-                    let result = raven_decode::thumbnail_path(&path, 640).map_err(|e| e.to_string());
+                    let result =
+                        raven_decode::thumbnail_path(&path, THUMB_MAX).map_err(|e| e.to_string());
                     if let Err(e) = &result {
                         log::warn!("thumb {}: {e}", path.display());
                     }
                     Done::Thumbnail { gen, idx, result }
+                }
+                Job::Warmup { path } => {
+                    let t = std::time::Instant::now();
+                    if let Err(e) = raven_decode::thumbnail_path(&path, THUMB_MAX) {
+                        log::debug!("warmup {}: {e}", path.display());
+                    } else {
+                        log::debug!(
+                            "warmup {} in {}ms",
+                            path.display(),
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    Done::Warmup
                 }
             };
             let _ = done.send(msg);

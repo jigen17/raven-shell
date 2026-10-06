@@ -252,13 +252,26 @@ impl Picker {
             .count()
     }
 
-    /// Claim the next thumbnail decode: marks it `Loading` and returns its
-    /// index and path for [`crate::jobs::Job::Thumbnail`].
+    /// Claim the next thumbnail decode: visible cards first (nearest to the
+    /// selection), then everything else by distance from the strip, so the
+    /// cards on screen fill in before the tails. Marks the slot `Loading`
+    /// and returns its index and path for [`crate::jobs::Job::Thumbnail`].
     pub fn take_pending_thumb(&mut self) -> Option<(usize, PathBuf)> {
-        let idx = self
-            .thumbs
-            .iter()
-            .position(|s| matches!(s, ThumbSlot::Pending))?;
+        let anchor = self.vis.get(self.sel).copied().unwrap_or(0);
+        let mut best: Option<((u8, i64), usize)> = None;
+        for (i, slot) in self.thumbs.iter().enumerate() {
+            if !matches!(slot, ThumbSlot::Pending) {
+                continue;
+            }
+            let rank = match self.vis.iter().position(|&v| v == i) {
+                Some(p) => (0, (p as i64 - self.sel as i64).abs()),
+                None => (1, (i as i64 - anchor as i64).abs()),
+            };
+            if best.map_or(true, |(b, _)| rank < b) {
+                best = Some((rank, i));
+            }
+        }
+        let idx = best?.1;
         self.thumbs[idx] = ThumbSlot::Loading;
         Some((idx, self.items[idx].path.clone()))
     }
@@ -305,6 +318,18 @@ impl Picker {
         self.phase = Phase::Opening;
         self.tween = Tween::new(0.0, 1.0, 0.16);
         self.needs_redraw = true;
+    }
+
+    /// Adopt the shell's theme: the font size drives the search field
+    /// (colors flow in through `paint`'s argument); redraw when on screen.
+    pub fn apply_theme(&mut self, theme: &Theme) {
+        if self.font_px != theme.font_size {
+            self.font_px = theme.font_size;
+            text::prewarm(&mut self.ui_renderer, "Search wallpapers", self.font_px);
+        }
+        if self.is_visible() {
+            self.needs_redraw = true;
+        }
     }
 
     /// Fade out, then flush the last present's frame callback before unmapping.
