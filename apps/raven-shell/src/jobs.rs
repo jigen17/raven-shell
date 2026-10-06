@@ -31,6 +31,13 @@ pub enum Job {
     Warmup {
         path: PathBuf,
     },
+    /// Album art for the media card: a local path, a `file://` URL, or an
+    /// http(s) URL fetched into a small on-disk cache. `key` is the shell's
+    /// art-url hash, echoed back in [`Done::Art`] for stale-result drops.
+    Art {
+        key: u64,
+        url: String,
+    },
 }
 
 /// A finished job, delivered through the wake socket.
@@ -49,6 +56,10 @@ pub enum Done {
     },
     /// One bake finished — just releases its budget slot.
     Warmup,
+    Art {
+        key: u64,
+        result: Result<DecodedImage, String>,
+    },
 }
 
 pub struct Workers {
@@ -129,6 +140,21 @@ impl Workers {
                     }
                     Done::Warmup
                 }
+                Job::Art { key, url } => {
+                    let t = std::time::Instant::now();
+                    let result = art_image(&url);
+                    match &result {
+                        Ok(img) => log::debug!(
+                            "media art {} ({}x{}) in {}ms",
+                            url,
+                            img.width,
+                            img.height,
+                            t.elapsed().as_millis()
+                        ),
+                        Err(e) => log::debug!("media art {url}: {e}"),
+                    }
+                    Done::Art { key, result }
+                }
             };
             let _ = done.send(msg);
             let mut waker = &*wake;
@@ -140,4 +166,58 @@ impl Workers {
     pub fn drain(&self) -> Vec<Done> {
         self.results.try_iter().collect()
     }
+}
+
+/// Longest art side — the card shows it at ~192 logical px, so 512 covers
+/// hidpi without shipping megabytes of album scan.
+const ART_MAX: u32 = 512;
+
+/// Resolve an `mpris:artUrl` to decoded pixels: local path (or `file://`)
+/// straight through, http(s) fetched once into the art cache first.
+fn art_image(url: &str) -> Result<DecodedImage, String> {
+    let path = if let Some(rest) = url.strip_prefix("file://") {
+        // players percent-encode spaces in file URLs; that's the common case
+        PathBuf::from(rest.replace("%20", " "))
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        fetch_http(url)?
+    } else {
+        PathBuf::from(url)
+    };
+    raven_decode::thumbnail_path(&path, ART_MAX).map_err(|e| e.to_string())
+}
+
+/// One cached fetch per URL: `~/.cache/raven/art/<hash>.img`, downloaded
+/// with curl (already on every desktop) into a `.part` and renamed, so a
+/// failed download never poisons the cache.
+fn fetch_http(url: &str) -> Result<PathBuf, String> {
+    let dir = dirs::cache_dir()
+        .ok_or("no cache dir")?
+        .join("raven")
+        .join("art");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{:x}.img", hash(url)));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let tmp = dir.join(format!("{:x}.part", hash(url)));
+    let status = std::process::Command::new("curl")
+        .args(["-sL", "--max-time", "8", "-o"])
+        .arg(&tmp)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("curl exit {status}"));
+    }
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+fn hash(s: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }

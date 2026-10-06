@@ -20,6 +20,8 @@ pub enum Command {
     WallQuit,
     /// `picker [open|close|toggle]` — the shell's wallpaper picker panel.
     Picker(PickerAction),
+    /// `media [open|close|toggle]` — the now-playing popup.
+    Media(PickerAction),
     /// `quit` — stop the shell itself.
     Quit,
     /// Anything else (kept raw so relaying stays lossless).
@@ -81,6 +83,12 @@ pub fn parse(line: &str) -> Command {
             _ => Command::Unparsed(line.to_string()),
         },
         Some("picker") => Command::Picker(match it.next() {
+            None | Some("toggle") => PickerAction::Toggle,
+            Some("open") => PickerAction::Open,
+            Some("close") => PickerAction::Close,
+            Some(_) => return Command::Unparsed(line.to_string()),
+        }),
+        Some("media") => Command::Media(match it.next() {
             None | Some("toggle") => PickerAction::Toggle,
             Some("open") => PickerAction::Open,
             Some("close") => PickerAction::Close,
@@ -150,6 +158,18 @@ mod tests {
         assert_eq!(
             parse("picker bogus"),
             Command::Unparsed("picker bogus".into())
+        );
+    }
+
+    #[test]
+    fn media_verbs() {
+        assert_eq!(parse("media"), Command::Media(PickerAction::Toggle));
+        assert_eq!(parse("media toggle"), Command::Media(PickerAction::Toggle));
+        assert_eq!(parse("media open"), Command::Media(PickerAction::Open));
+        assert_eq!(parse("media close"), Command::Media(PickerAction::Close));
+        assert_eq!(
+            parse("media bogus"),
+            Command::Unparsed("media bogus".into())
         );
     }
 }

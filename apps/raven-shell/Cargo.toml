@@ -22,5 +22,6 @@ wayland-client = { workspace = true }
 calloop = { workspace = true }
 calloop-wayland-source = { workspace = true }
 wgpu = { workspace = true }
+dirs = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }

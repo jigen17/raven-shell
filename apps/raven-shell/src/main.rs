@@ -6,6 +6,7 @@
 //! the client: `raven wall set <path>`, `raven picker toggle`, `raven quit`.
 
 mod jobs;
+mod media;
 mod picker;
 mod wallpaper;
 mod watchdog;
@@ -21,11 +22,13 @@ use calloop::EventLoop;
 use calloop::{Interest, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use jobs::{Done, Job, Workers};
+use media::{Action as MediaAction, MediaPanel};
 use picker::{Action, Picker};
 use raven_config::{Config, ConfigWatch, ThemePatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
+use raven_services::dbus::mpris::{self, PlayerInfo};
 use raven_services::{WallpaperConfig, WallpaperService};
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
@@ -64,8 +67,9 @@ usage:
   raven wall next                      rotate wallpaper
   raven wall status                    show current wallpaper
   raven picker [open|close|toggle]     wallpaper picker panel
+  raven media [open|close|toggle]      now-playing popup
   raven quit                           stop the shell
-";
+ ";
 
 /// Everything that arrives off the main paths and funnels into the shell
 /// through one calloop channel — config reloads now, services later.
@@ -151,6 +155,24 @@ struct Shell {
     /// `picker open` received over IPC — created on the next tick, not in the
     /// route callback, so the client always gets an instant reply.
     want_picker: bool,
+    /// The now-playing popup, created on `media open` like the picker.
+    media: Option<MediaPanel>,
+    /// `media open` received over IPC — created on the next tick.
+    want_media: bool,
+    /// Last MPRIS poll; the position ticks every second while a track
+    /// plays, which is exactly when the card should redraw.
+    media_state: Option<PlayerInfo>,
+    media_polled: Instant,
+    /// Set on open and after transport keys: poll again next tick.
+    media_force_poll: bool,
+    /// Art bookkeeping: hash of the url we want (0 = none), the decoded
+    /// image for it (kept across panel recreations), the key currently on
+    /// the workers, and the key of the last failed fetch (never retried
+    /// until the track changes).
+    media_art_key: u64,
+    media_art: Option<(u64, raven_decode::DecodedImage)>,
+    media_art_loading: Option<u64>,
+    media_art_failed: Option<u64>,
     /// Decode workers: results come back through the wake socket source.
     workers: Workers,
     /// Ordering for wallpaper jobs: only results newer than
@@ -323,6 +345,15 @@ fn run() {
         pending: Vec::new(),
         picker: None,
         want_picker: false,
+        media: None,
+        want_media: false,
+        media_state: None,
+        media_polled: Instant::now(),
+        media_force_poll: false,
+        media_art_key: 0,
+        media_art: None,
+        media_art_loading: None,
+        media_art_failed: None,
         workers,
         wall_seq: 0,
         wall_applied_seq: 0,
@@ -361,6 +392,10 @@ fn route(shell: &mut Shell, line: &str) -> Route {
         }
         Command::Picker(action) => {
             shell.picker_action(action);
+            Route::Respond("ok\n".into())
+        }
+        Command::Media(action) => {
+            shell.media_action(action);
             Route::Respond("ok\n".into())
         }
         Command::WallSet { path, mode, origin } => {
@@ -438,6 +473,24 @@ impl Shell {
                 Done::Warmup => {
                     self.warmup_in_flight = self.warmup_in_flight.saturating_sub(1);
                 }
+                Done::Art { key, result } => {
+                    if Some(key) != self.media_art_loading || key != self.media_art_key {
+                        continue; // the track changed while this was fetching
+                    }
+                    self.media_art_loading = None;
+                    match result {
+                        Ok(img) => {
+                            if let Some(m) = self.media.as_mut() {
+                                m.sync_art(key, &img);
+                            }
+                            self.media_art = Some((key, img));
+                        }
+                        Err(e) => {
+                            self.media_art_failed = Some(key);
+                            log::debug!("media art fetch: {e}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -495,6 +548,230 @@ impl Shell {
         if let Some(p) = self.picker.as_mut() {
             p.apply_theme(&self.theme);
         }
+        if let Some(m) = self.media.as_mut() {
+            m.apply_theme(&self.theme);
+        }
+    }
+
+    fn media_action(&mut self, action: PickerAction) {
+        let visible = self.media.as_ref().is_some_and(|m| m.is_visible());
+        match action {
+            PickerAction::Open => self.queue_media(),
+            PickerAction::Close => {
+                if visible {
+                    if let Some(m) = self.media.as_mut() {
+                        m.request_close();
+                    }
+                }
+            }
+            PickerAction::Toggle => {
+                if visible {
+                    if let Some(m) = self.media.as_mut() {
+                        m.request_close();
+                    }
+                } else {
+                    self.queue_media();
+                }
+            }
+        }
+    }
+
+    /// Queue an open for the next tick, with a fresh player poll first.
+    fn queue_media(&mut self) {
+        self.media_force_poll = true;
+        self.want_media = true;
+    }
+
+    fn open_media(&mut self) {
+        if self.media.is_none() {
+            let surface = self.compositor.create_surface(&self.qh);
+            let mut opts = LayerOpts::popup(Layer::Overlay, "raven-media", media::CARD);
+            opts.keyboard = KeyboardInteractivity::Exclusive;
+            let layer = self.layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                opts.layer,
+                Some(opts.namespace.as_str()),
+                None,
+            );
+            opts.apply(&layer);
+            layer.commit();
+            match MediaPanel::create(&self.conn, layer) {
+                Ok(m) => self.media = Some(m),
+                Err(e) => {
+                    log::error!("media init failed: {e}");
+                    eprintln!("raven: media init failed: {e}");
+                    return;
+                }
+            }
+            if let Some(m) = self.media.as_mut() {
+                m.apply_theme(&self.theme);
+                m.expect_art(self.media_art_key);
+                if let Some((key, img)) = &self.media_art {
+                    m.sync_art(*key, img);
+                }
+            }
+        }
+        // one overlay owns the keyboard at a time
+        if let Some(p) = self.picker.as_mut() {
+            p.request_close();
+        }
+        if let Some(m) = self.media.as_mut() {
+            m.open();
+        }
+        self.bootstrap_media();
+    }
+
+    /// Present one frame right after open/configure — same reason as
+    /// `bootstrap_picker`: the surface needs a buffer before the compositor
+    /// sends frame callbacks, and a fresh swapchain's first acquire can't
+    /// block.
+    fn bootstrap_media(&mut self) {
+        let Some(m) = self.media.as_mut() else {
+            return;
+        };
+        if !m.configured || !m.is_visible() {
+            return;
+        }
+        let mut list = DrawList::default();
+        m.paint(&mut list, &self.theme, self.media_state.as_ref());
+        let t = Instant::now();
+        watchdog::draw(3);
+        let mut result = m.draw(&list.cmds);
+        if matches!(
+            result,
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated)
+        ) {
+            let (w, h) = m.size;
+            log::warn!("media bootstrap surface lost/outdated at {w}x{h}");
+            m.configure(w, h, true);
+            if m.configured {
+                m.paint(&mut list, &self.theme, self.media_state.as_ref());
+                result = m.draw(&list.cmds);
+            }
+        }
+        match result {
+            Ok(()) => m.needs_redraw = false,
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("gpu out of memory, exiting");
+                self.exit = true;
+            }
+            Err(e) => log::warn!("media bootstrap draw: {e}"),
+        }
+        watchdog::draw(0);
+        let took = t.elapsed();
+        if took > Duration::from_millis(300) {
+            log::warn!("media bootstrap draw took {took:?}");
+        }
+    }
+
+    /// Refresh the now-playing state once a second (or immediately when
+    /// forced). Runs every tick, hidden or not, so opening the card always
+    /// lands on a warm state.
+    fn poll_media(&mut self) {
+        if !self.media_force_poll && self.media_polled.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.media_force_poll = false;
+        self.media_polled = Instant::now();
+        let next = mpris::snapshot();
+        if next == self.media_state {
+            return;
+        }
+        let meaningful = match (&next, &self.media_state) {
+            (Some(a), Some(b)) => a.bus_name != b.bus_name || a.status != b.status || a.title != b.title,
+            _ => true,
+        };
+        if meaningful {
+            log::info!(
+                "mpris: {}",
+                next.as_ref().map_or_else(
+                    || "no player".to_string(),
+                    |p| format!("{} — {} ({})", p.identity, p.title, p.status)
+                )
+            );
+        }
+        self.media_state = next;
+        if let Some(m) = self.media.as_mut() {
+            m.needs_redraw = true;
+        }
+        self.sync_art_request();
+    }
+
+    /// Point the panel at the current track's art: clear a cover from
+    /// another track, drop stale decoded pixels, and submit a fetch when
+    /// this one hasn't been tried yet.
+    fn sync_art_request(&mut self) {
+        let key = self
+            .media_state
+            .as_ref()
+            .map(|p| if p.art_url.is_empty() { 0 } else { hash64(&p.art_url) })
+            .unwrap_or(0);
+        self.media_art_key = key;
+        if let Some(m) = self.media.as_mut() {
+            m.expect_art(key);
+        }
+        if self.media_art.as_ref().is_some_and(|(k, _)| *k != key) {
+            self.media_art = None;
+        }
+        if self.media_art_failed.is_some_and(|f| f != key) {
+            self.media_art_failed = None;
+        }
+        if key == 0
+            || self.media_art_loading == Some(key)
+            || self.media_art_failed == Some(key)
+            || self.media_art.as_ref().is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let Some(url) = self.media_state.as_ref().map(|p| p.art_url.clone()) else {
+            return;
+        };
+        self.media_art_loading = Some(key);
+        self.workers.submit(Job::Art { key, url });
+    }
+
+    /// Execute one transport key press from the card, then refresh state
+    /// so the answer (status, position) shows up on the very next tick.
+    fn run_media_action(&mut self, action: MediaAction) {
+        match action {
+            MediaAction::None => return,
+            MediaAction::Close => {
+                if let Some(m) = self.media.as_mut() {
+                    m.request_close();
+                }
+                return;
+            }
+            MediaAction::Toggle | MediaAction::Next | MediaAction::Previous => {}
+        }
+        let Some(state) = self.media_state.clone() else {
+            return;
+        };
+        let call: fn(&str) -> Result<(), String> = match action {
+            MediaAction::Toggle => {
+                if !state.can_pause {
+                    return;
+                }
+                mpris::play_pause
+            }
+            MediaAction::Next => {
+                if !state.can_next {
+                    return;
+                }
+                mpris::next_track
+            }
+            MediaAction::Previous => {
+                if !state.can_prev {
+                    return;
+                }
+                mpris::previous_track
+            }
+            _ => return,
+        };
+        if let Err(e) = call(&state.bus_name) {
+            log::warn!("media control: {e}");
+        }
+        self.media_force_poll = true;
     }
 
     fn open_picker(&mut self) {
@@ -615,6 +892,11 @@ impl Shell {
             self.want_picker = false;
             self.open_picker();
         }
+        self.poll_media();
+        if self.want_media {
+            self.want_media = false;
+            self.open_media();
+        }
 
         // Top up thumbnail decodes on the workers (visible-first, a few in
         // flight; results land through the wake socket). This runs before the
@@ -648,8 +930,9 @@ impl Shell {
             self.workers.submit(Job::Warmup { path });
         }
 
-        let visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
-        if !visible {
+        let picker_visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
+        let media_visible = self.media.as_ref().is_some_and(|m| m.is_visible());
+        if !picker_visible && !media_visible {
             self.pending.clear();
             return;
         }
@@ -670,11 +953,24 @@ impl Shell {
             if let Some(p) = self.picker.as_mut() {
                 p.needs_redraw = true;
             }
+            if let Some(m) = self.media.as_mut() {
+                m.needs_redraw = true;
+            }
         }
 
+        // The visible overlay owns the keys; opening one closes the other,
+        // so only one can be mid-animation at any moment.
+        let mut media_action: Option<MediaAction> = None;
         let mut request_close = false;
         let mut apply: Option<PathBuf> = None;
-        if let Some(p) = self.picker.as_mut() {
+        if media_visible {
+            if let Some(m) = self.media.as_mut() {
+                media_action = match m.interact(&mut self.ui) {
+                    MediaAction::None => None,
+                    a => Some(a),
+                };
+            }
+        } else if let Some(p) = self.picker.as_mut() {
             match p.interact(&mut self.ui) {
                 Action::None => {}
                 Action::Close => request_close = true,
@@ -690,23 +986,48 @@ impl Shell {
                 p.request_close();
             }
         }
-
-        let Some(p) = self.picker.as_mut() else {
-            return;
-        };
-        p.advance(dt);
-        if !p.configured && p.is_visible() && p.size.0 > 0 {
-            let (w, h) = p.size;
-            let fallback = self.output_size;
-            p.configure(w, h, fallback, true);
+        if let Some(action) = media_action {
+            self.run_media_action(action);
         }
-        if (p.needs_redraw || p.is_animating()) && p.configured && !p.frame_pending {
-            p.frame_pending = true;
-            let surface = p.layer.wl_surface().clone();
-            p.layer.wl_surface().frame(&self.qh, surface);
-            p.layer.commit();
+
+        if let Some(p) = self.picker.as_mut() {
+            p.advance(dt);
+            if !p.configured && p.is_visible() && p.size.0 > 0 {
+                let (w, h) = p.size;
+                let fallback = self.output_size;
+                p.configure(w, h, fallback, true);
+            }
+            if (p.needs_redraw || p.is_animating()) && p.configured && !p.frame_pending {
+                p.frame_pending = true;
+                let surface = p.layer.wl_surface().clone();
+                p.layer.wl_surface().frame(&self.qh, surface);
+                p.layer.commit();
+            }
+        }
+        if let Some(m) = self.media.as_mut() {
+            m.advance(dt);
+            if !m.configured && m.is_visible() && m.size.0 > 0 {
+                let (w, h) = m.size;
+                m.configure(w, h, true);
+            }
+            if (m.needs_redraw || m.is_animating()) && m.configured && !m.frame_pending {
+                m.frame_pending = true;
+                let surface = m.layer.wl_surface().clone();
+                m.layer.wl_surface().frame(&self.qh, surface);
+                m.layer.commit();
+            }
         }
     }
+}
+
+/// Stable id for an art url: the same cover maps to the same key across
+/// polls, panel recreations and worker results.
+fn hash64(s: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 fn to_ui(e: InputEvent, pointer: Point) -> Option<UiEvent> {
@@ -811,6 +1132,34 @@ impl CompositorHandler for Shell {
                     }
                 }
             }
+        } else if let Some(m) = self.media.as_mut() {
+            if m.layer.wl_surface() == surface {
+                m.on_frame();
+                if m.is_visible() && m.needs_redraw && m.configured {
+                    let mut list = DrawList::default();
+                    m.paint(&mut list, &self.theme, self.media_state.as_ref());
+                    let t = Instant::now();
+                    watchdog::draw(3);
+                    match m.draw(&list.cmds) {
+                        Ok(()) => m.needs_redraw = false,
+                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                            let (w, h) = m.size;
+                            log::warn!("media surface lost/outdated at {w}x{h}");
+                            m.configure(w, h, true);
+                        }
+                        Err(wgpu::SurfaceError::OutOfMemory) => {
+                            log::error!("gpu out of memory, exiting");
+                            self.exit = true;
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {}
+                    }
+                    watchdog::draw(0);
+                    let took = t.elapsed();
+                    if took > Duration::from_millis(300) {
+                        log::warn!("media draw took {took:?}");
+                    }
+                }
+            }
         }
     }
 
@@ -825,7 +1174,11 @@ impl CompositorHandler for Shell {
             || self
                 .picker
                 .as_ref()
-                .is_some_and(|p| p.layer.wl_surface() == surface);
+                .is_some_and(|p| p.layer.wl_surface() == surface)
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|m| m.layer.wl_surface() == surface);
         if mine {
             self.note_output(output);
         }
@@ -850,6 +1203,11 @@ impl LayerShellHandler for Shell {
             if p.layer.wl_surface() == layer.wl_surface() {
                 log::info!("picker surface closed by compositor");
                 self.picker = None;
+            }
+        } else if let Some(m) = &self.media {
+            if m.layer.wl_surface() == layer.wl_surface() {
+                log::info!("media surface closed by compositor");
+                self.media = None;
             }
         }
     }
@@ -881,6 +1239,15 @@ impl LayerShellHandler for Shell {
                 p.configure(configure.new_size.0, configure.new_size.1, fallback, false);
             }
             self.bootstrap_picker();
+        } else if self
+            .media
+            .as_ref()
+            .is_some_and(|m| m.layer.wl_surface() == layer.wl_surface())
+        {
+            if let Some(m) = self.media.as_mut() {
+                m.configure(configure.new_size.0, configure.new_size.1, false);
+            }
+            self.bootstrap_media();
         }
     }
 }
