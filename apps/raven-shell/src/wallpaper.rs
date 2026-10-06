@@ -48,6 +48,7 @@ impl Wallpaper {
         let layer = layer_shell.create_layer_surface(
             qh, surface, opts.layer, Some(opts.namespace.as_str()), None,
         );
+        opts.apply(&layer);
         layer.commit();
         Self {
             layer,
