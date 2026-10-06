@@ -11,3 +11,5 @@ dirs = { workspace = true }
 rand = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+zbus = { workspace  =  true  }
+futures-util = { workspace  =  true }
