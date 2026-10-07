@@ -5,7 +5,9 @@
 //! (`$XDG_RUNTIME_DIR/raven.sock`) for external scripts. With arguments it is
 //! the client: `raven wall set <path>`, `raven picker toggle`, `raven quit`.
 
+mod auth;
 mod jobs;
+mod lock;
 mod media;
 mod picker;
 mod wallpaper;
@@ -16,7 +18,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use calloop::channel::{channel, Event};
+use calloop::channel::{channel, Event, Sender};
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::EventLoop;
 use calloop::{Interest, Mode, PostAction};
@@ -28,7 +30,9 @@ use raven_config::{Config, ConfigWatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
-use raven_services::dbus::mpris::{self, PlayerInfo};
+use raven_services::dbus::mpris::{self, MprisEvent, PlayerInfo};
+use raven_services::dbus::polkit::{self, AuthRequest, PolkitEvent, PolkitHandle};
+use raven_services::dbus::power::{self, PowerEvent, PowerState};
 use raven_services::{WallpaperConfig, WallpaperService};
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
@@ -41,12 +45,17 @@ use smithay_client_toolkit::delegate_output;
 use smithay_client_toolkit::delegate_pointer;
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::delegate_seat;
+use smithay_client_toolkit::delegate_session_lock;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::session_lock::{
+    SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
+    SessionLockSurfaceConfigure,
+};
 use smithay_client_toolkit::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
@@ -56,6 +65,8 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
+use lock::LockScreen;
+use auth::{Action as AuthAction, AuthPanel};
 use wallpaper::Wallpaper;
 
 const USAGE: &str = "\
@@ -68,13 +79,20 @@ usage:
   raven wall status                    show current wallpaper
   raven picker [open|close|toggle]     wallpaper picker panel
   raven media [open|close|toggle]      now-playing popup
+  raven lock                           engage the session lock screen
+  raven unlock                         release the session lock screen
+  raven polkit-test                    pop the polkit password dialog (debug)
   raven quit                           stop the shell
  ";
 
 /// Everything that arrives off the main paths and funnels into the shell
-/// through one calloop channel — config reloads now, services later.
+/// through one calloop channel — config reloads, then the event-driven
+/// D-Bus watchers (MPRIS players, UPower, polkit prompts).
 enum AppEvent {
     Config(Config),
+    Mpris(MprisEvent),
+    Power(PowerEvent),
+    Polkit(PolkitEvent),
 }
 
 /// The configured `style` preset with the user's `[theme]` overrides
@@ -173,12 +191,35 @@ struct Shell {
     media: Option<MediaPanel>,
     /// `media open` received over IPC — created on the next tick.
     want_media: bool,
-    /// Last MPRIS poll; the position ticks every second while a track
-    /// plays, which is exactly when the card should redraw.
+    /// The polkit password dialog — the UI face of the agent; the agent
+    /// itself only talks to the bus.
+    auth: Option<AuthPanel>,
+    /// A prompt waiting to be opened on the next tick.
+    want_auth: Option<AuthRequest>,
+    /// Channel back into the shell's event loop (helper results).
+    app_tx: Sender<AppEvent>,
+    /// ext-session-lock state machine (bound at startup; `lock()` starts it).
+    session_lock_state: SessionLockState,
+    /// The live session lock, `Some` from `lock()` until unlocked or
+    /// finished by the compositor.
+    lock: Option<LockScreen>,
+    /// `lock` received over IPC — engaged on the next tick, after the
+    /// route has already replied "ok".
+    want_lock: bool,
+    /// Active player (`media_players` first, Playing > Paused > Stopped):
+    /// what the media card paints. Kept current by watcher events alone.
     media_state: Option<PlayerInfo>,
-    media_polled: Instant,
-    /// Set on open and after transport keys: poll again next tick.
-    media_force_poll: bool,
+    /// Every player the watcher has told us about, sorted for the pick.
+    media_players: Vec<PlayerInfo>,
+    /// (when, position_us) of the active player's last fresh read.
+    /// `Position` never signals, so a Playing card advances it locally
+    /// between events (re-anchored on Seeked / status changes).
+    media_pos_anchor: (Instant, i64),
+    /// Latest UPower snapshot, same event channel as MPRIS.
+    power: PowerState,
+    /// Polkit agent control side: answers/cancels open authentication
+    /// prompts (its events arrive on the same channel as MPRIS/UPower).
+    polkit: Option<PolkitHandle>,
     /// Art bookkeeping: hash of the url we want (0 = none), the decoded
     /// image for it (kept across panel recreations), the key currently on
     /// the workers, and the key of the last failed fetch (never retried
@@ -277,22 +318,56 @@ fn run() {
         Config::default()
     });
     let (app_tx, app_rx) = channel::<AppEvent>();
-    let config_watch = match raven_config::watch(&config_path, move |cfg| {
-        let _ = app_tx.send(AppEvent::Config(cfg));
-    }) {
-        Ok(w) => {
-            log::info!("config watching {}", config_path.display());
-            handle
-                .insert_source(app_rx, |ev, _, shell: &mut Shell| {
-                    if let Event::Msg(AppEvent::Config(cfg)) = ev {
-                        shell.apply_config(cfg);
-                    }
-                })
-                .expect("app event source");
-            Some(w)
+    handle
+        .insert_source(app_rx, |ev, _, shell: &mut Shell| match ev {
+            Event::Msg(AppEvent::Config(cfg)) => shell.apply_config(cfg),
+            Event::Msg(AppEvent::Mpris(ev)) => shell.on_mpris(ev),
+            Event::Msg(AppEvent::Power(ev)) => shell.on_power(ev),
+            Event::Msg(AppEvent::Polkit(ev)) => shell.on_polkit(ev),
+            Event::Closed => log::warn!("app event channel closed"),
+        })
+        .expect("app event source");
+    let config_watch = {
+        let cfg_tx = app_tx.clone();
+        match raven_config::watch(&config_path, move |cfg| {
+            let _ = cfg_tx.send(AppEvent::Config(cfg));
+        }) {
+            Ok(w) => {
+                log::info!("config watching {}", config_path.display());
+                Some(w)
+            }
+            Err(e) => {
+                log::warn!("config watch: {e}");
+                None
+            }
         }
+    };
+
+    // Event-driven D-Bus: one thread per watcher, events delivered over
+    // the same calloop channel as config reloads. Nothing polls behind
+    // them — the shell just applies what arrives.
+    let mpris_tx = app_tx.clone();
+    if let Err(e) = mpris::spawn(move |ev| {
+        let _ = mpris_tx.send(AppEvent::Mpris(ev));
+    }) {
+        log::warn!("mpris watcher: {e}");
+    }
+    let power_tx = app_tx.clone();
+    if let Err(e) = power::spawn(move |ev| {
+        let _ = power_tx.send(AppEvent::Power(ev));
+    }) {
+        log::warn!("upower watcher: {e}");
+    }
+    // Polkit agent: holds each prompt's D-Bus reply open until the shell
+    // answers (or cancels) through the handle stored below. Its dialog is
+    // the `auth` popup; helper round-trips come back over `polkit_tx`.
+    let polkit_tx = app_tx.clone();
+    let polkit = match polkit::spawn(move |ev| {
+        let _ = polkit_tx.send(AppEvent::Polkit(ev));
+    }) {
+        Ok((_thread, handle)) => Some(handle),
         Err(e) => {
-            log::warn!("config watch: {e}");
+            log::warn!("polkit agent: {e}");
             None
         }
     };
@@ -328,6 +403,7 @@ fn run() {
     let registry_state = RegistryState::new(&globals);
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
+    let session_lock_state = SessionLockState::new(&globals, &qh);
 
     let service = WallpaperService::new().unwrap_or_else(|e| {
         log::warn!("wallpaper config: {e}, using defaults");
@@ -365,9 +441,17 @@ fn run() {
         want_picker: false,
         media: None,
         want_media: false,
+        auth: None,
+        want_auth: None,
+        app_tx,
+        session_lock_state,
+        lock: None,
+        want_lock: false,
         media_state: None,
-        media_polled: Instant::now(),
-        media_force_poll: false,
+        media_players: Vec::new(),
+        media_pos_anchor: (Instant::now(), 0),
+        power: PowerState::default(),
+        polkit,
         media_art_key: 0,
         media_art: None,
         media_art_loading: None,
@@ -417,6 +501,18 @@ fn route(shell: &mut Shell, line: &str) -> Route {
             shell.media_action(action);
             Route::Respond("ok\n".into())
         }
+        Command::Lock => {
+            shell.want_lock = true;
+            Route::Respond("ok\n".into())
+        }
+        Command::Unlock => {
+            shell.unlock();
+            Route::Respond("ok\n".into())
+        }
+        Command::PolkitTest => match shell.polkit_test() {
+            Ok(()) => Route::Respond("ok\n".into()),
+            Err(e) => Route::Respond(format!("err: {e}\n")),
+        },
         Command::WallSet { path, mode, origin } => {
             if !path.is_file() {
                 return Route::Respond(format!("err: no such file {}\n", path.display()));
@@ -570,6 +666,9 @@ impl Shell {
         if let Some(m) = self.media.as_mut() {
             m.apply_theme(&self.theme);
         }
+        if let Some(a) = self.auth.as_mut() {
+            a.apply_theme(&self.theme);
+        }
     }
 
     fn media_action(&mut self, action: PickerAction) {
@@ -595,9 +694,9 @@ impl Shell {
         }
     }
 
-    /// Queue an open for the next tick, with a fresh player poll first.
+    /// Queue an open for the next tick. State is always current — the
+    /// watcher keeps it warm even while the card is closed.
     fn queue_media(&mut self) {
-        self.media_force_poll = true;
         self.want_media = true;
     }
 
@@ -687,34 +786,43 @@ impl Shell {
         }
     }
 
-    /// Refresh the now-playing state once a second (or immediately when
-    /// forced). Runs every tick, hidden or not, so opening the card always
-    /// lands on a warm state.
-    fn poll_media(&mut self) {
-        if !self.media_force_poll && self.media_polled.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.media_force_poll = false;
-        self.media_polled = Instant::now();
-        let next = match mpris::snapshot() {
-            Ok(s) => s,
-            Err(e) => {
-                // a stalled player or a bus hiccup must not empty the card
-                log::warn!("mpris poll: {e} — keeping last state");
-                return;
+    /// Apply one watcher event: keep the player list sorted
+    /// (Playing → Paused → Stopped), re-derive the active player, and
+    /// re-anchor the local position from the fresh read. The media card
+    /// redraws only when something visible actually moved.
+    fn on_mpris(&mut self, ev: MprisEvent) {
+        match &ev {
+            MprisEvent::Upsert(info) => match self
+                .media_players
+                .iter_mut()
+                .find(|p| p.bus_name == info.bus_name)
+            {
+                Some(slot) => *slot = info.clone(),
+                None => self.media_players.push(info.clone()),
+            },
+            MprisEvent::Removed(bus) => {
+                self.media_players.retain(|p| p.bus_name.as_str() != bus.as_str())
             }
-        };
-        if next == self.media_state {
-            return;
         }
-        let meaningful = match (&next, &self.media_state) {
-            (Some(a), Some(b)) => a.bus_name != b.bus_name || a.status != b.status || a.title != b.title,
-            _ => true,
-        };
-        if meaningful {
+        self.media_players.sort_by_key(|p| match p.status.as_str() {
+            "Playing" => 0,
+            "Paused" => 1,
+            _ => 2,
+        });
+
+        let prev = self.media_state.take();
+        self.media_state = self.media_players.first().cloned();
+        let active_bus = self
+            .media_state
+            .as_ref()
+            .map(|p| p.bus_name.as_str())
+            .unwrap_or_default();
+        let for_active = matches!(&ev, MprisEvent::Upsert(i) if i.bus_name == active_bus);
+        let moved = prev != self.media_state;
+        if moved {
             log::info!(
                 "mpris: {}",
-                next.as_ref().map_or_else(
+                self.media_state.as_ref().map_or_else(
                     || "no player".to_string(),
                     |p| {
                         let art = short(&p.art_url, 90);
@@ -722,12 +830,305 @@ impl Shell {
                     }
                 )
             );
+            if let Some(m) = self.media.as_mut() {
+                m.needs_redraw = true;
+            }
+            self.sync_art_request();
         }
-        self.media_state = next;
+        // a fresh read of the active player (or an active-player switch)
+        // restarts the locally interpolated position from that read
+        if for_active || moved {
+            if let Some(p) = &self.media_state {
+                self.media_pos_anchor = (Instant::now(), p.position_us);
+            }
+        }
+    }
+
+    /// Local position interpolation: `Position` isn't a notifying
+    /// property, so while the active player is Playing the card advances
+    /// it from the last fresh read; only a `Seeked` or a status change
+    /// re-reads it from the bus.
+    fn tick_media_position(&mut self) {
+        let now = Instant::now();
+        let Some(state) = self.media_state.as_mut() else {
+            return;
+        };
+        if state.status != "Playing" {
+            self.media_pos_anchor = (now, state.position_us);
+            return;
+        }
+        let (anchor_at, anchor_pos) = self.media_pos_anchor;
+        let mut pos = anchor_pos + now.duration_since(anchor_at).as_micros() as i64;
+        if state.length_us > 0 {
+            pos = pos.min(state.length_us);
+        }
+        if pos == state.position_us {
+            return;
+        }
+        // the card prints seconds — redraw when that visible second
+        // flips, not on every microsecond of drift
+        let visible_flip = pos / 1_000_000 != state.position_us / 1_000_000;
+        state.position_us = pos;
+        if visible_flip {
+            if let Some(m) = self.media.as_mut() {
+                m.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Latest UPower snapshot: store it and log real changes (the state
+    /// is read by whoever draws the battery indicator next).
+    fn on_power(&mut self, ev: PowerEvent) {
+        let PowerEvent::Update(state) = ev;
+        if state == self.power {
+            return;
+        }
+        log::info!(
+            "power: on_battery={} devices={}",
+            state.on_battery,
+            state
+                .devices
+                .iter()
+                .map(|d| format!("{} {:.0}%", d.icon_name, d.percentage))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.power = state;
+    }
+
+    /// Engage ext-session-lock. Surfaces are created in the `locked`
+    /// handler once the compositor confirms — `lock()` itself just asks.
+    fn start_lock(&mut self) {
+        if self.lock.is_some() {
+            return;
+        }
+        match self.session_lock_state.lock(&self.qh) {
+            Ok(session_lock) => {
+                log::info!("session lock requested");
+                self.lock = Some(LockScreen::new(session_lock));
+            }
+            Err(e) => log::warn!("session lock: {e}"),
+        }
+    }
+
+    /// Release the session lock (drops the surfaces, then unlocks).
+    fn unlock(&mut self) {
+        if let Some(mut screen) = self.lock.take() {
+            screen.unlock();
+            log::info!("session unlocked");
+        }
+    }
+
+    /// Debug trigger: ask polkitd to authorize against the shell's own
+    /// pid, so the auth dialog pops up without an external `pkcheck`.
+    fn polkit_test(&mut self) -> Result<(), String> {
+        use std::process::{Command as Proc, Stdio};
+
+        if self.polkit.is_none() {
+            return Err("no polkit agent running in this shell".into());
+        }
+        Proc::new("pkcheck")
+            .args(["-a", "org.freedesktop.policykit.exec", "-u", "-p"])
+            .arg(std::process::id().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("pkcheck: {e}"))
+    }
+
+    /// Polkit wants a password dialog: queue it for the next tick. The
+    /// D-Bus reply stays held until the dialog answers (`respond`), the
+    /// user cancels (`cancel`), or polkitd dismisses the request itself.
+    fn on_polkit(&mut self, ev: PolkitEvent) {
+        match ev {
+            PolkitEvent::ShowPrompt(req) => {
+                log::info!(
+                    "polkit: prompt for {} as {}",
+                    req.action_id,
+                    req.identities
+                        .first()
+                        .map(|i| i.display.as_str())
+                        .unwrap_or("root")
+                );
+                self.want_auth = Some(req);
+            }
+            PolkitEvent::DismissPrompt { cookie } => {
+                // polkitd gave up (timeout, another agent won): drop a
+                // queued or open dialog for that cookie without replying —
+                // the held answer was released by polkitd's own call.
+                if self.want_auth.as_ref().is_some_and(|r| r.cookie == cookie) {
+                    self.want_auth = None;
+                }
+                if self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|a| a.req.cookie == cookie)
+                {
+                    log::info!("polkit: prompt dismissed ({cookie})");
+                    self.close_auth(false);
+                }
+            }
+            PolkitEvent::AuthResult { cookie, ok, error } => {
+                if !self.auth.as_ref().is_some_and(|a| a.req.cookie == cookie) {
+                    return;
+                }
+                if ok {
+                    self.close_auth(false);
+                } else if let Some(e) = error {
+                    log::info!("polkit: {e}");
+                    if let Some(a) = self.auth.as_mut() {
+                        a.auth_failed(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Show the password dialog for a held request. One overlay owns the
+    /// keyboard, so the other panels close.
+    fn open_auth(&mut self, req: AuthRequest) {
+        if self.auth.is_none() {
+            let surface = self.compositor.create_surface(&self.qh);
+            let mut opts = LayerOpts::popup(Layer::Overlay, "raven-auth", auth::CARD);
+            opts.keyboard = KeyboardInteractivity::Exclusive;
+            let layer = self.layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                opts.layer,
+                Some(opts.namespace.as_str()),
+                None,
+            );
+            opts.apply(&layer);
+            layer.commit();
+            match AuthPanel::create(&self.conn, layer, req.clone()) {
+                Ok(a) => self.auth = Some(a),
+                Err(e) => {
+                    log::error!("auth dialog init failed: {e}");
+                    // Can't draw the dialog — deny the request instead of
+                    // leaving polkitd waiting on our held reply.
+                    if let Some(polkit) = &self.polkit {
+                        polkit.cancel(&req.cookie);
+                    }
+                    return;
+                }
+            }
+        } else if let Some(a) = self.auth.as_ref() {
+            // polkitd serializes prompts, but a stale one must not stay
+            // held under a fresh dialog.
+            if a.req.cookie != req.cookie {
+                if let Some(polkit) = &self.polkit {
+                    polkit.cancel(&a.req.cookie);
+                }
+            }
+        }
+        if let Some(a) = self.auth.as_mut() {
+            a.set_request(req);
+            a.open(&mut self.ui);
+        }
+        // one overlay owns the keyboard at a time
+        if let Some(p) = self.picker.as_mut() {
+            p.request_close();
+        }
         if let Some(m) = self.media.as_mut() {
-            m.needs_redraw = true;
+            m.request_close();
         }
-        self.sync_art_request();
+        self.bootstrap_auth();
+    }
+
+    /// Close the dialog; `cancel` also releases the held polkit request
+    /// (Esc), while success/dismissal leave the reply to its own path.
+    fn close_auth(&mut self, cancel: bool) {
+        if cancel {
+            if let Some(a) = self.auth.as_ref() {
+                let cookie = a.req.cookie.clone();
+                if let Some(polkit) = &self.polkit {
+                    polkit.cancel(&cookie);
+                }
+            }
+        }
+        if let Some(a) = self.auth.as_mut() {
+            a.request_close();
+        }
+    }
+
+    /// Send the typed password through the agent's helper round-trip; the
+    /// dialog freezes until [`PolkitEvent::AuthResult`] comes back.
+    fn submit_auth(&mut self, password: String) {
+        let Some((busy, req)) = self.auth.as_ref().map(|a| (a.busy(), a.req.clone())) else {
+            return;
+        };
+        if busy {
+            return;
+        }
+        let Some(identity) = req.identities.first().cloned() else {
+            log::warn!("polkit: prompt without identities, denying");
+            self.close_auth(true);
+            return;
+        };
+        let cookie = req.cookie.clone();
+        if !self.polkit.as_ref().is_some_and(|p| p.is_pending(&cookie)) {
+            self.close_auth(false);
+            return;
+        }
+        let Some(a) = self.auth.as_mut() else {
+            return;
+        };
+        a.set_busy(true);
+        let tx = self.app_tx.clone();
+        let Some(polkit) = self.polkit.as_ref() else {
+            return;
+        };
+        let cb_cookie = cookie.clone();
+        polkit.respond(&cookie, &identity, &password, move |result| {
+            let _ = tx.send(AppEvent::Polkit(PolkitEvent::AuthResult {
+                cookie: cb_cookie,
+                ok: result.is_ok(),
+                error: result.err(),
+            }));
+        });
+    }
+
+    /// Present one dialog frame right after open/configure (same reason
+    /// as `bootstrap_picker`/`bootstrap_media`: the surface needs a
+    /// buffer before the compositor sends frame callbacks).
+    fn bootstrap_auth(&mut self) {
+        let Some(a) = self.auth.as_mut() else {
+            return;
+        };
+        if !a.configured || !a.is_visible() {
+            return;
+        }
+        let mut list = DrawList::default();
+        a.paint(&mut list, &self.theme);
+        let t = Instant::now();
+        watchdog::draw(4);
+        let mut result = a.draw(&list.cmds);
+        if matches!(
+            result,
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated)
+        ) {
+            let (w, h) = a.size;
+            log::warn!("auth bootstrap surface lost/outdated at {w}x{h}");
+            a.configure(w, h, true);
+            if a.configured {
+                a.paint(&mut list, &self.theme);
+                result = a.draw(&list.cmds);
+            }
+        }
+        match result {
+            Ok(()) => a.needs_redraw = false,
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("gpu out of memory, exiting");
+                self.exit = true;
+            }
+            Err(e) => log::warn!("auth bootstrap draw: {e}"),
+        }
+        watchdog::draw(0);
+        let took = t.elapsed();
+        if took > Duration::from_millis(300) {
+            log::warn!("auth bootstrap draw took {took:?}");
+        }
     }
 
     /// Point the panel at the current track's art. Track identity (bus +
@@ -825,7 +1226,8 @@ impl Shell {
         if let Err(e) = call(&state.bus_name) {
             log::warn!("media control: {e}");
         }
-        self.media_force_poll = true;
+        // no forced refresh: the player answers with its own
+        // PropertiesChanged / Seeked, which arrive as Upsert events
     }
 
     fn open_picker(&mut self) {
@@ -946,10 +1348,17 @@ impl Shell {
             self.want_picker = false;
             self.open_picker();
         }
-        self.poll_media();
+        self.tick_media_position();
         if self.want_media {
             self.want_media = false;
             self.open_media();
+        }
+        if let Some(req) = self.want_auth.take() {
+            self.open_auth(req);
+        }
+        if self.want_lock {
+            self.want_lock = false;
+            self.start_lock();
         }
 
         // Top up thumbnail decodes on the workers (visible-first, a few in
@@ -986,7 +1395,8 @@ impl Shell {
 
         let picker_visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         let media_visible = self.media.as_ref().is_some_and(|m| m.is_visible());
-        if !picker_visible && !media_visible {
+        let auth_visible = self.auth.as_ref().is_some_and(|a| a.is_visible());
+        if !picker_visible && !media_visible && !auth_visible {
             self.pending.clear();
             return;
         }
@@ -1010,14 +1420,22 @@ impl Shell {
             if let Some(m) = self.media.as_mut() {
                 m.needs_redraw = true;
             }
+            if let Some(a) = self.auth.as_mut() {
+                a.needs_redraw = true;
+            }
         }
 
         // The visible overlay owns the keys; opening one closes the other,
         // so only one can be mid-animation at any moment.
         let mut media_action: Option<MediaAction> = None;
+        let mut auth_action = AuthAction::None;
         let mut request_close = false;
         let mut apply: Option<PathBuf> = None;
-        if media_visible {
+        if auth_visible {
+            if let Some(a) = self.auth.as_mut() {
+                auth_action = a.interact(&mut self.ui);
+            }
+        } else if media_visible {
             if let Some(m) = self.media.as_mut() {
                 media_action = match m.interact(&mut self.ui) {
                     MediaAction::None => None,
@@ -1030,6 +1448,11 @@ impl Shell {
                 Action::Close => request_close = true,
                 Action::Apply(path) => apply = Some(path),
             }
+        }
+        match auth_action {
+            AuthAction::None => {}
+            AuthAction::Cancel => self.close_auth(true),
+            AuthAction::Submit(pw) => self.submit_auth(pw),
         }
         if let Some(path) = apply {
             self.submit_wallpaper(path, None, None);
@@ -1069,6 +1492,19 @@ impl Shell {
                 let surface = m.layer.wl_surface().clone();
                 m.layer.wl_surface().frame(&self.qh, surface);
                 m.layer.commit();
+            }
+        }
+        if let Some(a) = self.auth.as_mut() {
+            a.advance(dt);
+            if !a.configured && a.is_visible() && a.size.0 > 0 {
+                let (w, h) = a.size;
+                a.configure(w, h, true);
+            }
+            if (a.needs_redraw || a.is_animating()) && a.configured && !a.frame_pending {
+                a.frame_pending = true;
+                let surface = a.layer.wl_surface().clone();
+                a.layer.wl_surface().frame(&self.qh, surface);
+                a.layer.commit();
             }
         }
     }
@@ -1231,6 +1667,38 @@ impl CompositorHandler for Shell {
                     }
                 }
             }
+        } else if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.layer.wl_surface() == surface)
+        {
+            if let Some(a) = self.auth.as_mut() {
+                a.on_frame();
+                if a.is_visible() && a.needs_redraw && a.configured {
+                    let mut list = DrawList::default();
+                    a.paint(&mut list, &self.theme);
+                    let t = Instant::now();
+                    watchdog::draw(4);
+                    match a.draw(&list.cmds) {
+                        Ok(()) => a.needs_redraw = false,
+                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                            let (w, h) = a.size;
+                            log::warn!("auth surface lost/outdated at {w}x{h}");
+                            a.configure(w, h, true);
+                        }
+                        Err(wgpu::SurfaceError::OutOfMemory) => {
+                            log::error!("gpu out of memory, exiting");
+                            self.exit = true;
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {}
+                    }
+                    watchdog::draw(0);
+                    let took = t.elapsed();
+                    if took > Duration::from_millis(300) {
+                        log::warn!("auth draw took {took:?}");
+                    }
+                }
+            }
         }
     }
 
@@ -1249,7 +1717,11 @@ impl CompositorHandler for Shell {
             || self
                 .media
                 .as_ref()
-                .is_some_and(|m| m.layer.wl_surface() == surface);
+                .is_some_and(|m| m.layer.wl_surface() == surface)
+            || self
+                .auth
+                .as_ref()
+                .is_some_and(|a| a.layer.wl_surface() == surface);
         if mine {
             self.note_output(output);
         }
@@ -1284,6 +1756,19 @@ impl LayerShellHandler for Shell {
         {
             log::info!("media surface closed by compositor");
             self.media = None;
+        } else if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.layer.wl_surface() == layer.wl_surface())
+        {
+            log::info!("auth surface closed by compositor");
+            // The request is still held — deny it rather than leave
+            // polkitd waiting on our reply.
+            if let Some(a) = self.auth.take() {
+                if let Some(polkit) = &self.polkit {
+                    polkit.cancel(&a.req.cookie);
+                }
+            }
         }
     }
 
@@ -1323,6 +1808,56 @@ impl LayerShellHandler for Shell {
                 m.configure(configure.new_size.0, configure.new_size.1, false);
             }
             self.bootstrap_media();
+        } else if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.layer.wl_surface() == layer.wl_surface())
+        {
+            if let Some(a) = self.auth.as_mut() {
+                a.configure(configure.new_size.0, configure.new_size.1, false);
+            }
+            self.bootstrap_auth();
+        }
+    }
+}
+
+impl SessionLockHandler for Shell {
+    /// The compositor accepted the lock — surface per output, configured
+    /// and painted on the first configure that follows.
+    fn locked(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, session_lock: SessionLock) {
+        let Some(screen) = self.lock.as_mut() else {
+            log::warn!("locked callback without a lock handle");
+            return;
+        };
+        let count = screen.add_surfaces(
+            &self.compositor,
+            self.output_state.outputs().collect::<Vec<_>>().into_iter(),
+            qh,
+        );
+        log::info!("session locked ({count} lock surfaces)");
+        let _ = session_lock;
+    }
+
+    /// Compositor ended the lock (denied, or another locker took over).
+    /// Drop ours; sctk knows the lock is no longer held.
+    fn finished(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _session_lock: SessionLock) {
+        if self.lock.take().is_some() {
+            log::info!("session lock finished by compositor");
+        }
+    }
+
+    fn configure(
+        &mut self,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let theme = &self.theme;
+        let fallback = self.output_size;
+        if let Some(screen) = self.lock.as_mut() {
+            screen.configure(conn, surface.wl_surface(), configure.new_size, fallback, theme);
         }
     }
 }
@@ -1496,6 +2031,7 @@ delegate_seat!(Shell);
 delegate_keyboard!(Shell);
 delegate_pointer!(Shell);
 delegate_layer!(Shell);
+delegate_session_lock!(Shell);
 delegate_registry!(Shell);
 
 impl ProvidesRegistryState for Shell {

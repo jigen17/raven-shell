@@ -13,3 +13,9 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 zbus = { workspace  =  true  }
 futures-util = { workspace  =  true }
+async-io = { workspace = true }
+log = { workspace = true }
+notify.workspace = true
+
+[dev-dependencies]
+log = { workspace = true }

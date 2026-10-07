@@ -2247,9 +2247,12 @@ dependencies = [
 name = "raven-services"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "chrono",
  "dirs",
  "futures-util",
+ "log",
+ "notify",
  "rand 0.8.8",
  "raven-providers",
  "serde",

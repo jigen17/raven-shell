@@ -12,5 +12,4 @@
 
 pub mod dbus;
 pub mod local;
-
 pub use local::{ResolvedAnimation, WallpaperConfig, WallpaperService};

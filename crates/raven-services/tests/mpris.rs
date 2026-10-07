@@ -152,7 +152,7 @@ fn mpris_proxy_talks_spec_correct_mpris() {
     assert_eq!(player.position().expect("Position property"), 1_234);
 
     // the three control calls: wire members must be PlayPause/Next/Previous
-    player.toggle().expect("toggle → PlayPause");
+    player.toggle_play_pause().expect("toggle → PlayPause");
     player.next().expect("next → Next");
     player.previous().expect("previous → Previous");
     assert_eq!(

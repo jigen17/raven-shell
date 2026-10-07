@@ -1,53 +1,81 @@
-// MPRIS players: track state, art, playback control (zbus).
-use std::cell::RefCell;
+//! MPRIS players over D-Bus — event-driven, never polled.
+//!
+//! [`spawn`] starts one thread that owns an async zbus connection: it
+//! subscribes first, discovers every player (building a well-known →
+//! unique-owner map), reads them all in parallel with 500ms caps — then
+//! only reacts to bus events: a player appeared or left
+//! (`NameOwnerChanged`), a player property changed (`PropertiesChanged`),
+//! a seek (`Seeked`). Each event re-reads just the player it came from
+//! and pushes an [`MprisEvent`] into the shell's calloop channel; the
+//! shell builds its player list purely from those events. Transport
+//! calls stay blocking: rare key presses, never the event path.
+
 use std::collections::HashMap;
 use std::time::Duration;
 
-use zbus::blocking::connection::{Builder, Connection};
+use futures_util::future::join_all;
+use futures_util::StreamExt;
+use zbus::blocking::connection::{Builder as BlockingBuilder, Connection as BlockingConn};
+use zbus::fdo::{DBusProxy, PropertiesProxy};
+use zbus::message::Type;
 use zbus::proxy;
 use zbus::zvariant::{OwnedValue, Value};
+use zbus::{Connection, MatchRule, Message, MessageStream};
 
-/// Every well-known MPRIS name starts with this; players own e.g.
-/// `org.mpris.MediaPlayer2.vlc`.
-const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+use super::{timed, vanished};
+
+pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+/// The player interface name — the `PropertiesChanged` arg0 filter at the
+/// bus, and the interface both `GetAll` reads use.
+const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+/// `playerctld` mirrors whichever player is active, so every track would
+/// land on the card twice; the mirror loses to the real player.
+const MIRROR: &str = "playerctld";
 
 #[proxy(
     interface = "org.mpris.MediaPlayer2.Player",
-    default_service = "org.mpris.MediaPlayer2",
     default_path = "/org/mpris/MediaPlayer2"
 )]
 pub trait Player {
-    // wire name is PlayPause per the MPRIS spec — zbus pascal-cases the
-    // rust name otherwise, which would send "Toggle" to real players
+    fn play(&self) -> zbus::Result<()>;
+    fn pause(&self) -> zbus::Result<()>;
     #[zbus(name = "PlayPause")]
-    fn toggle(&self) -> zbus::Result<()>;
+    fn toggle_play_pause(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
     fn next(&self) -> zbus::Result<()>;
     fn previous(&self) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn seeked(&self, position_us: i64) -> zbus::Result<()>;
+    fn seek(&self, offset_us: i64) -> zbus::Result<()>;
+    fn set_position(
+        &self,
+        track_id: zbus::zvariant::ObjectPath<'_>,
+        position_us: i64,
+    ) -> zbus::Result<()>;
 
     #[zbus(property)]
     fn playback_status(&self) -> zbus::Result<String>;
     #[zbus(property)]
+    fn loop_status(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_loop_status(&self, status: &str) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn shuffle(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_shuffle(&self, shuffle: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn volume(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn set_volume(&self, volume: f64) -> zbus::Result<()>;
+    #[zbus(property)]
     fn metadata(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
-    #[zbus(property(emits_changed_signal = "false"))]
+    /// MPRIS `Position` (µs). Read-only and never signals — the watcher
+    /// snapshots it via GetAll; callers should interpolate locally while
+    /// playing instead of calling this.
+    #[zbus(property)]
     fn position(&self) -> zbus::Result<i64>;
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn can_play(&self) -> zbus::Result<bool>;
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn can_pause(&self) -> zbus::Result<bool>;
-    // spec names are CanGoNext / CanGoPrevious
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn can_go_next(&self) -> zbus::Result<bool>;
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn can_go_previous(&self) -> zbus::Result<bool>;
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn can_seek(&self) -> zbus::Result<bool>;
 }
+
 #[proxy(
     interface = "org.mpris.MediaPlayer2",
-    default_service = "org.mpris.MediaPlayer2",
     default_path = "/org/mpris/MediaPlayer2"
 )]
 pub trait MprisRoot {
@@ -55,10 +83,13 @@ pub trait MprisRoot {
     fn identity(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn desktop_entry(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn can_raise(&self) -> zbus::Result<bool>;
+    fn raise(&self) -> zbus::Result<()>;
+    fn quit(&self) -> zbus::Result<()>;
 }
 
-/// One player's now-playing state, as read by [`snapshot`]. `PartialEq` so
-/// the shell can diff polls and redraw only when something moved.
+/// Consolidated state snapshot for a specific media player.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PlayerInfo {
     pub bus_name: String,
@@ -70,11 +101,409 @@ pub struct PlayerInfo {
     pub art_url: String,
     pub length_us: i64,
     pub position_us: i64,
+    pub volume: f64,
+    pub shuffle: bool,
+    pub loop_status: String,
     pub can_play: bool,
     pub can_pause: bool,
     pub can_next: bool,
     pub can_prev: bool,
     pub can_seek: bool,
+}
+
+/// What the watcher tells the shell about. The shell's `media_players`
+/// list is built purely from these — there is no poll behind them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MprisEvent {
+    /// A player appeared or one of its properties changed: replace the
+    /// entry with this `bus_name` (insert it if new).
+    Upsert(PlayerInfo),
+    /// The player behind this well-known bus name is gone (or unreadable).
+    Removed(String),
+}
+
+pub struct MprisManager {
+    conn: Connection,
+}
+
+impl MprisManager {
+    /// Initialize a connection to the session D-Bus.
+    pub async fn new() -> Result<Self, zbus::Error> {
+        let conn = Connection::session().await?;
+        Ok(Self { conn })
+    }
+
+    /// List all currently available MPRIS bus names (e.g.
+    /// `org.mpris.MediaPlayer2.spotify`), minus the playerctld mirror.
+    pub async fn list_players(&self) -> Result<Vec<String>, zbus::Error> {
+        let dbus = DBusProxy::new(&self.conn).await?;
+        let names = dbus.list_names().await?;
+        Ok(names
+            .into_iter()
+            .filter(|n| n.as_str().starts_with(MPRIS_PREFIX))
+            .filter(|n| !n.as_str()[MPRIS_PREFIX.len()..].starts_with(MIRROR))
+            .map(|n| n.to_string())
+            .collect())
+    }
+
+    /// Read every available player in parallel, each read capped at
+    /// 500ms: one hung Firefox must not delay the others (let alone a
+    /// sequential loop behind it).
+    pub async fn get_all_players_info(&self) -> Vec<PlayerInfo> {
+        let Ok(names) = self.list_players().await else {
+            return Vec::new();
+        };
+        join_all(names.iter().map(|n| self.read_timed(n)))
+            .await
+            .into_iter()
+            .filter_map(|res| res.ok().flatten())
+            .collect()
+    }
+
+    /// Select active player automatically (`Playing` > `Paused` > `Stopped`).
+    pub async fn snapshot_active(&self) -> Result<Option<PlayerInfo>, zbus::Error> {
+        let players = self.get_all_players_info().await;
+        if players.is_empty() {
+            return Ok(None);
+        }
+
+        let best = players.into_iter().min_by_key(|p| match p.status.as_str() {
+            "Playing" => 0,
+            "Paused" => 1,
+            _ => 2,
+        });
+
+        Ok(best)
+    }
+
+    /// Reads player details via batch property calls (`GetAll` per
+    /// interface). `Ok(None)` — the name vanished or exposes no usable
+    /// `Player` interface: skip it, never show it. `Err` — a real failure
+    /// (timeout, disconnect): the caller keeps its last state instead of
+    /// flashing an empty card.
+    pub async fn read_player(&self, bus_name: &str) -> Result<Option<PlayerInfo>, String> {
+        let props = PropertiesProxy::builder(&self.conn)
+            .destination(bus_name)
+            .map_err(|e| e.to_string())?
+            .path("/org/mpris/MediaPlayer2")
+            .map_err(|e| e.to_string())?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let player_iface: zbus::names::InterfaceName =
+            PLAYER_IFACE.try_into().expect("static interface name");
+        let root_iface: zbus::names::InterfaceName = "org.mpris.MediaPlayer2"
+            .try_into()
+            .expect("static interface name");
+
+        let player_props = match props.get_all(player_iface).await {
+            Ok(map) => map,
+            Err(e) if vanished(&e) => return Ok(None),
+            Err(e) => return Err(format!("{bus_name}: {e}")),
+        };
+
+        let status = meta_str(&player_props, "PlaybackStatus");
+        if status.is_empty() {
+            // implements the interface but not the spec — not worth showing
+            return Ok(None);
+        }
+
+        let identity = meta_str(
+            &props.get_all(root_iface).await.unwrap_or_default(),
+            "Identity",
+        );
+        let identity = if identity.is_empty() {
+            bus_name
+                .strip_prefix(MPRIS_PREFIX)
+                .unwrap_or(bus_name)
+                .to_string()
+        } else {
+            identity
+        };
+
+        let meta = player_props
+            .get("Metadata")
+            .cloned()
+            .and_then(|v| HashMap::<String, OwnedValue>::try_from(v).ok())
+            .unwrap_or_default();
+
+        Ok(Some(PlayerInfo {
+            bus_name: bus_name.to_string(),
+            identity,
+            status,
+            title: meta_str(&meta, "xesam:title"),
+            artists: meta_list(&meta, "xesam:artist"),
+            album: meta_str(&meta, "xesam:album"),
+            art_url: meta_str(&meta, "mpris:artUrl"),
+            length_us: meta_num(&meta, "mpris:length"),
+            position_us: meta_num(&player_props, "Position"),
+            volume: prop_f64(&player_props, "Volume", 1.0),
+            shuffle: prop_bool(&player_props, "Shuffle", false),
+            loop_status: meta_str(&player_props, "LoopStatus"),
+            can_play: prop_bool(&player_props, "CanPlay", true),
+            can_pause: prop_bool(&player_props, "CanPause", true),
+            can_next: prop_bool(&player_props, "CanGoNext", true),
+            can_prev: prop_bool(&player_props, "CanGoPrevious", true),
+            can_seek: prop_bool(&player_props, "CanSeek", true),
+        }))
+    }
+
+    /// [`read_player`] capped at 500ms — a busy player delays its own
+    /// card, never the watcher loop.
+    pub async fn read_timed(&self, bus_name: &str) -> Result<Option<PlayerInfo>, String> {
+        timed(format!("read {bus_name}"), self.read_player(bus_name)).await?
+    }
+
+    /// Player-specific proxy instance for issuing transport control commands.
+    pub async fn player<'a>(&'a self, bus_name: &'a str) -> Result<PlayerProxy<'a>, zbus::Error> {
+        PlayerProxy::builder(&self.conn)
+            .destination(bus_name)?
+            .build()
+            .await
+    }
+
+    /// `PropertiesChanged` for MPRIS player interfaces only — arg0
+    /// filtering happens at the bus, so every other service's property
+    /// traffic never wakes this thread. Yields the raw signal; the
+    /// sender (a unique name) gets attributed via the discovery map.
+    pub async fn listen_player_changes(&self) -> Result<MessageStream, zbus::Error> {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .interface("org.freedesktop.DBus.Properties")?
+            .member("PropertiesChanged")?
+            .arg(0, PLAYER_IFACE)?
+            .build();
+        MessageStream::for_match_rule(rule, &self.conn, None).await
+    }
+
+    /// `Seeked` — a position jump. `Position` is a non-signalling
+    /// property, so this (plus a status change) is the only fresh-position
+    /// read; between events the UI advances the position locally.
+    pub async fn listen_seeked(&self) -> Result<MessageStream, zbus::Error> {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .interface(PLAYER_IFACE)?
+            .member("Seeked")?
+            .build();
+        MessageStream::for_match_rule(rule, &self.conn, None).await
+    }
+
+    /// Players appearing on or leaving the bus (e.g. Spotify launched,
+    /// VLC closed). Yields raw `NameOwnerChanged` signals; the caller
+    /// picks the ones that are MPRIS names.
+    pub async fn listen_player_lifecycle(&self) -> Result<MessageStream, zbus::Error> {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .build();
+        MessageStream::for_match_rule(rule, &self.conn, None).await
+    }
+}
+
+/// Start the watcher on its own thread. `on_event` runs from that thread
+/// for every player change; the thread rides until the process exits.
+pub fn spawn<F>(on_event: F) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: Fn(MprisEvent) + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("mpris-watcher".into())
+        .spawn(move || async_io::block_on(watch(on_event)))
+}
+
+async fn watch<F>(on_event: F)
+where
+    F: Fn(MprisEvent),
+{
+    if let Err(e) = drive(&on_event).await {
+        log::warn!("mpris watcher stopped: {e}");
+    }
+}
+
+async fn drive<F>(on_event: &F) -> Result<(), String>
+where
+    F: Fn(MprisEvent),
+{
+    let mgr = MprisManager::new()
+        .await
+        .map_err(|e| format!("session bus: {e}"))?;
+    let dbus = DBusProxy::new(&mgr.conn)
+        .await
+        .map_err(|e| format!("dbus proxy: {e}"))?;
+
+    // Subscribe before discovering: a player appearing between the
+    // listing and the first read still reaches us (queued, replayed).
+    let mut changes = mgr
+        .listen_player_changes()
+        .await
+        .map_err(|e| e.to_string())?
+        .fuse();
+    let mut seeked = mgr.listen_seeked().await.map_err(|e| e.to_string())?.fuse();
+    let mut lifecycle = mgr
+        .listen_player_lifecycle()
+        .await
+        .map_err(|e| e.to_string())?
+        .fuse();
+
+    // Discovery: well-known → unique owner map. Signals only carry the
+    // unique sender, so without this a changed player is unattributable.
+    let players = mgr
+        .list_players()
+        .await
+        .map_err(|e| format!("list names: {e}"))?;
+    let owners = join_all(players.iter().map(|n| {
+        let n = n.clone();
+        let dbus = &dbus;
+        async move {
+            let bus: zbus::names::BusName<'_> = n
+                .as_str()
+                .try_into()
+                .expect("listed name is a valid bus name");
+            let owner = timed(format!("owner of {n}"), dbus.get_name_owner(bus)).await;
+            (n, owner)
+        }
+    }))
+    .await;
+    let mut by_well: HashMap<String, String> = HashMap::new();
+    for (name, owner) in owners {
+        match owner {
+            Ok(Ok(unique)) => {
+                by_well.insert(name, unique.to_string());
+            }
+            Ok(Err(e)) => log::debug!("mpris: owner of {name}: {e}"),
+            Err(e) => log::debug!("mpris: {e}"),
+        }
+    }
+
+    // First contact: every player read in parallel — the card is warm
+    // before it ever opens, and no poll ever runs afterwards.
+    for res in join_all(players.iter().map(|n| mgr.read_timed(n))).await {
+        match res {
+            Ok(Some(info)) => on_event(MprisEvent::Upsert(info)),
+            Ok(None) => {}
+            Err(e) => log::debug!("mpris: {e}"),
+        }
+    }
+
+    loop {
+        futures_util::select! {
+            msg = lifecycle.next() => match msg {
+                Some(Ok(msg)) => lifecycle_event(&mgr, msg, &mut by_well, on_event).await?,
+                Some(Err(e)) => return Err(format!("name-owner stream: {e}")),
+                None => return Err("name-owner stream closed".into()),
+            },
+            msg = changes.next() => match msg {
+                Some(Ok(msg)) => re_read_sender(&mgr, msg, &by_well, on_event).await?,
+                Some(Err(e)) => return Err(format!("properties stream: {e}")),
+                None => return Err("properties stream closed".into()),
+            },
+            msg = seeked.next() => match msg {
+                Some(Ok(msg)) => re_read_sender(&mgr, msg, &by_well, on_event).await?,
+                Some(Err(e)) => return Err(format!("seeked stream: {e}")),
+                None => return Err("seeked stream closed".into()),
+            },
+        }
+    }
+}
+
+/// A name's owner changed: a player appeared (read it once, `Upsert`) or
+/// left (`Removed`). Mirrors (`playerctld`) and non-MPRIS names are
+/// filtered before anything else happens.
+async fn lifecycle_event<F>(
+    mgr: &MprisManager,
+    msg: Message,
+    by_well: &mut HashMap<String, String>,
+    on_event: &F,
+) -> Result<(), String>
+where
+    F: Fn(MprisEvent),
+{
+    let (name, _old, new) = msg
+        .body()
+        .deserialize::<(String, String, String)>()
+        .map_err(|e| format!("NameOwnerChanged args: {e}"))?;
+    if !name.starts_with(MPRIS_PREFIX) || name[MPRIS_PREFIX.len()..].starts_with(MIRROR) {
+        return Ok(());
+    }
+    if new.is_empty() {
+        by_well.remove(&name);
+        log::debug!("mpris: {name} left the bus");
+        on_event(MprisEvent::Removed(name));
+        return Ok(());
+    }
+    by_well.insert(name.clone(), new);
+    match mgr.read_timed(&name).await {
+        Ok(Some(info)) => on_event(MprisEvent::Upsert(info)),
+        // a name with no usable Player interface (a launcher, a stub):
+        // nothing to show, and nothing that was shown stays
+        Ok(None) => {}
+        Err(e) => log::debug!("mpris: {name}: {e} — keeping last state"),
+    }
+    Ok(())
+}
+
+/// `PropertiesChanged` / `Seeked` carry only the unique sender: attribute
+/// it through the discovery map, then re-read just that one player.
+async fn re_read_sender<F>(
+    mgr: &MprisManager,
+    msg: Message,
+    by_well: &HashMap<String, String>,
+    on_event: &F,
+) -> Result<(), String>
+where
+    F: Fn(MprisEvent),
+{
+    let header = msg.header();
+    let Some(sender) = header.sender() else {
+        return Ok(());
+    };
+    let Some(well) = by_well
+        .iter()
+        .find(|(_, unique)| unique.as_str() == sender.as_str())
+        .map(|(well, _)| well.clone())
+    else {
+        // filtered mirror or a player we never discovered — not ours
+        return Ok(());
+    };
+    match mgr.read_timed(&well).await {
+        Ok(Some(info)) => on_event(MprisEvent::Upsert(info)),
+        // vanished mid-read or a stub interface: drop it from the card
+        Ok(None) => on_event(MprisEvent::Removed(well)),
+        // timeout / disconnect: keep the last state, never flash empty
+        Err(e) => log::debug!("mpris: {well}: {e} — keeping last state"),
+    }
+    Ok(())
+}
+
+/// Transport: each call builds its own short-lived connection — these run
+/// on rare key presses, not on the watcher path.
+pub fn play_pause(bus_name: &str) -> Result<(), String> {
+    control(bus_name, |p| p.toggle_play_pause())
+}
+
+pub fn next_track(bus_name: &str) -> Result<(), String> {
+    control(bus_name, |p| p.next())
+}
+
+pub fn previous_track(bus_name: &str) -> Result<(), String> {
+    control(bus_name, |p| p.previous())
+}
+
+fn control(
+    bus: &str,
+    call: impl FnOnce(&PlayerProxyBlocking<'_>) -> zbus::Result<()>,
+) -> Result<(), String> {
+    let conn = connect()?;
+    let player = PlayerProxyBlocking::builder(&conn)
+        .destination(bus)
+        .map_err(|e| e.to_string())?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .map_err(|e| e.to_string())?;
+    call(&player).map_err(|e| e.to_string())
 }
 
 /// Session-bus address for this process: env override first, then the
@@ -106,202 +535,20 @@ pub fn session_address() -> String {
     format!("unix:path=/run/user/{uid}/bus")
 }
 
-/// A fresh connection with a short method timeout: a hung player can stall
-/// one poll for half a second, never the shell's main loop for the zbus
-/// default (25s).
-fn connect() -> Result<Connection, String> {
-    Builder::address(session_address().as_str())
+/// A fresh connection with a short method timeout: a hung player can
+/// stall one transport call for half a second, never longer (the zbus
+/// default is 25s).
+fn connect() -> Result<BlockingConn, String> {
+    BlockingBuilder::address(session_address().as_str())
         .map_err(|e| e.to_string())?
         .method_timeout(Duration::from_millis(500))
         .build()
         .map_err(|e| e.to_string())
 }
 
-thread_local! {
-    /// Shared session-bus connection, reused across polls: the handshake
-    /// alone cost more than the reads it carried. Taken for the duration
-    /// of a poll and put back, so the borrow checker never sees it in use.
-    static CONN: RefCell<Option<Connection>> = const { RefCell::new(None) };
-}
-
-/// Read the preferred player on the session bus — `Playing` wins, then
-/// `Paused`, then anything else. One blocking poll; the shell paces the
-/// calls itself.
-///
-/// `Ok(None)` means no MPRIS name exists (nothing is playing — show the
-/// empty card). `Err` means the bus or every player misbehaved — a Firefox
-/// busy decoding can blow the 500ms timeout answering property reads — and
-/// the caller keeps its last state instead of flashing an empty card.
-pub fn snapshot() -> Result<Option<PlayerInfo>, String> {
-    let conn = match CONN.with(|slot| slot.borrow_mut().take()) {
-        Some(conn) => conn,
-        None => connect()?,
-    };
-    let (result, bus_ok) = poll_players(&conn);
-    if bus_ok {
-        CONN.with(|slot| *slot.borrow_mut() = Some(conn));
-    }
-    result
-}
-
-/// Read every MPRIS name on `conn`. The bool reports whether the bus
-/// itself behaved: a failed name listing indicts the connection (the
-/// caller drops it), a stalled player does not (reconnecting every poll
-/// would waste the reuse).
-fn poll_players(conn: &Connection) -> (Result<Option<PlayerInfo>, String>, bool) {
-    let names = match zbus::blocking::fdo::DBusProxy::new(conn) {
-        Ok(bus) => match bus.list_names() {
-            Ok(names) => names,
-            Err(e) => return (Err(format!("list names: {e}")), false),
-        },
-        Err(e) => return (Err(format!("bus proxy: {e}")), false),
-    };
-    let mut best: Option<(u8, PlayerInfo)> = None;
-    let mut first_err: Option<String> = None;
-    for name in names.iter().filter(|n| n.starts_with(MPRIS_PREFIX)) {
-        match read_player(conn, name) {
-            Ok(Some(info)) => {
-                let rank = match info.status.as_str() {
-                    "Playing" => 0,
-                    "Paused" => 1,
-                    _ => 2,
-                };
-                if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-                    let found_playing = rank == 0;
-                    best = Some((rank, info));
-                    if found_playing {
-                        break;
-                    }
-                }
-            }
-            // vanished mid-poll or exposes no Player interface: skip it
-            Ok(None) => continue,
-            // one hung player must not hide a playing one — remember the
-            // error and only report it if nothing at all was readable
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    let out = if let Some((_, info)) = best {
-        Ok(Some(info))
-    } else {
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(None),
-        }
-    };
-    (out, true)
-}
-
-/// Transport: each call builds its own short-lived connection — these run
-/// on rare key presses, not on the poll path.
-pub fn play_pause(bus_name: &str) -> Result<(), String> {
-    control(bus_name, |p| p.toggle())
-}
-
-pub fn next_track(bus_name: &str) -> Result<(), String> {
-    control(bus_name, |p| p.next())
-}
-
-pub fn previous_track(bus_name: &str) -> Result<(), String> {
-    control(bus_name, |p| p.previous())
-}
-
-fn control(
-    bus: &str,
-    call: impl FnOnce(&PlayerProxyBlocking<'_>) -> zbus::Result<()>,
-) -> Result<(), String> {
-    let conn = connect()?;
-    let player = PlayerProxyBlocking::builder(&conn)
-        .destination(bus)
-        .map_err(|e| e.to_string())?
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .map_err(|e| e.to_string())?;
-    call(&player).map_err(|e| e.to_string())
-}
-
-/// Full state of one player via a single `GetAll` per interface — the
-/// per-property reads of the old version meant ~10 round trips per player,
-/// each one more opportunity for a busy browser to miss the timeout.
-/// `Ok(None)` — the name vanished or exposes no `Player` interface (skip
-/// it). `Err` — a real failure (stall, disconnect): the caller must not
-/// treat a slow player as "no player".
-fn read_player(conn: &Connection, bus: &str) -> Result<Option<PlayerInfo>, String> {
-    let props = zbus::blocking::fdo::PropertiesProxy::builder(conn)
-        .destination(bus)
-        .map_err(|e| e.to_string())?
-        // Properties is a served interface — without a path the call has no
-        // destination object ("Parameter `path` was not specified"). MPRIS
-        // serves it at the standard object path for both interfaces.
-        .path("/org/mpris/MediaPlayer2")
-        .map_err(|e| e.to_string())?
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let player_iface: zbus::names::InterfaceName = "org.mpris.MediaPlayer2.Player"
-        .try_into()
-        .expect("static interface name");
-    let root_iface: zbus::names::InterfaceName = "org.mpris.MediaPlayer2"
-        .try_into()
-        .expect("static interface name");
-    let player = match props.get_all(player_iface) {
-        Ok(all) => all,
-        Err(e) if vanished(&e) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let status = meta_str(&player, "PlaybackStatus");
-    if status.is_empty() {
-        // implements the interface but not the spec — not worth showing
-        return Ok(None);
-    }
-    let identity = props
-        .get_all(root_iface)
-        .map(|root| meta_str(&root, "Identity"))
-        .unwrap_or_else(|_| bus.to_string());
-    let meta = player
-        .get("Metadata")
-        .cloned()
-        .and_then(|v| HashMap::<String, OwnedValue>::try_from(v).ok())
-        .unwrap_or_default();
-    Ok(Some(PlayerInfo {
-        bus_name: bus.to_string(),
-        identity,
-        status,
-        title: meta_str(&meta, "xesam:title"),
-        artists: meta_list(&meta, "xesam:artist"),
-        album: meta_str(&meta, "xesam:album"),
-        art_url: meta_str(&meta, "mpris:artUrl"),
-        length_us: meta_num(&meta, "mpris:length"),
-        position_us: meta_num(&player, "Position"),
-        can_play: prop_bool(&player, "CanPlay", true),
-        can_pause: prop_bool(&player, "CanPause", true),
-        can_next: prop_bool(&player, "CanGoNext", true),
-        can_prev: prop_bool(&player, "CanGoPrevious", true),
-        can_seek: prop_bool(&player, "CanSeek", true),
-    }))
-}
-
-/// True when the error only means the name or interface is gone — the
-/// player left the bus or never had a `Player` interface (skip, don't
-/// report). Everything else — timeouts, disconnects — is real.
-fn vanished(e: &zbus::fdo::Error) -> bool {
-    matches!(
-        e,
-        zbus::fdo::Error::ServiceUnknown(_)
-            | zbus::fdo::Error::NameHasNoOwner(_)
-            | zbus::fdo::Error::UnknownMethod(_)
-            | zbus::fdo::Error::UnknownObject(_)
-            | zbus::fdo::Error::UnknownInterface(_)
-            | zbus::fdo::Error::UnknownProperty(_)
-    )
-}
-
-/// Metadata string; some players hand `xesam:artist` as a single-element
-/// array instead of a bare string, so both shapes read as one string.
-fn meta_str(meta: &HashMap<String, OwnedValue>, key: &str) -> String {
-    match meta.get(key).map(|v| &**v) {
+// Helpers for reading zvariant variants safely
+fn meta_str(map: &HashMap<String, OwnedValue>, key: &str) -> String {
+    match map.get(key).map(|v| &**v) {
         Some(Value::Str(s)) => s.to_string(),
         Some(Value::Array(a)) => a
             .first()
@@ -314,9 +561,8 @@ fn meta_str(meta: &HashMap<String, OwnedValue>, key: &str) -> String {
     }
 }
 
-/// Metadata string list (`xesam:artist` can be one string or many).
-fn meta_list(meta: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
-    match meta.get(key).map(|v| &**v) {
+fn meta_list(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
+    match map.get(key).map(|v| &**v) {
         Some(Value::Str(s)) => vec![s.to_string()],
         Some(Value::Array(a)) => a
             .iter()
@@ -329,22 +575,34 @@ fn meta_list(meta: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
     }
 }
 
-/// Metadata integer (`mpris:length`, microseconds).
-fn meta_num(meta: &HashMap<String, OwnedValue>, key: &str) -> i64 {
-    match meta.get(key).map(|v| &**v) {
+/// Metadata number (`mpris:length`, `Position`): players disagree on the
+/// wire type, so every integer flavour — plus f64 and a stringified
+/// number — reads as `i64`.
+fn meta_num(map: &HashMap<String, OwnedValue>, key: &str) -> i64 {
+    match map.get(key).map(|v| &**v) {
         Some(Value::I64(v)) => *v,
         Some(Value::U64(v)) => *v as i64,
         Some(Value::I32(v)) => *v as i64,
         Some(Value::U32(v)) => *v as i64,
+        Some(Value::I16(v)) => *v as i64,
+        Some(Value::U16(v)) => *v as i64,
+        Some(Value::U8(v)) => *v as i64,
+        Some(Value::F64(v)) => *v as i64,
+        Some(Value::Str(s)) => s.to_string().parse().unwrap_or(0),
         _ => 0,
     }
 }
 
-/// Boolean player property (`CanPlay` and friends) with the spec's
-/// permissive default when the key is absent.
-fn prop_bool(all: &HashMap<String, OwnedValue>, key: &str, default: bool) -> bool {
-    match all.get(key).map(|v| &**v) {
+fn prop_bool(map: &HashMap<String, OwnedValue>, key: &str, default: bool) -> bool {
+    match map.get(key).map(|v| &**v) {
         Some(Value::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn prop_f64(map: &HashMap<String, OwnedValue>, key: &str, default: f64) -> f64 {
+    match map.get(key).map(|v| &**v) {
+        Some(Value::F64(f)) => *f,
         _ => default,
     }
 }

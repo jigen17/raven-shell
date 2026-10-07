@@ -24,6 +24,9 @@ pub struct TextInput {
     radius: f32,
     text: String,
     cursor: usize,
+    /// Password mode: the value stays real (submit sends it), the paint
+    /// shows one bullet per character.
+    secret: bool,
     /// Mirror of `ui.is_focused(self.id)`, refreshed at the end of every
     /// `interact` so `paint` can read it without the `Ui`.
     focused: bool,
@@ -37,6 +40,7 @@ impl TextInput {
             radius: 0.0,
             text: String::new(),
             cursor: 0,
+            secret: false,
             focused: false,
         }
     }
@@ -48,6 +52,12 @@ impl TextInput {
 
     pub fn radius(mut self, r: f32) -> Self {
         self.radius = r;
+        self
+    }
+
+    /// Mask the painted text with bullets (password fields).
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
         self
     }
 
@@ -134,6 +144,18 @@ impl TextInput {
         let line_y = rect.y + (rect.h - px * 1.2).max(0.0) * 0.5;
         if self.text.is_empty() {
             text::draw(list, &self.placeholder, rect.x + pad, line_y, px, theme.text_dim);
+        } else if self.secret {
+            let bullets = "•".repeat(self.text.chars().count());
+            text::draw(list, &bullets, rect.x + pad, line_y, px, theme.text);
+            if self.focused {
+                let before = "•".repeat(self.cursor);
+                let caret_x = rect.x + pad + text::width(&before, px);
+                list.fill_rect(
+                    Rect::new(caret_x + 1.0, line_y + 1.0, 1.5, px),
+                    theme.accent,
+                    0.0,
+                );
+            }
         } else {
             text::draw(list, &self.text, rect.x + pad, line_y, px, theme.text);
             if self.focused {

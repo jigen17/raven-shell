@@ -22,6 +22,13 @@ pub enum Command {
     Picker(PickerAction),
     /// `media [open|close|toggle]` — the now-playing popup.
     Media(PickerAction),
+    /// `lock` — engage the session lock (ext-session-lock lock screen).
+    Lock,
+    /// `unlock` — release the session lock again.
+    Unlock,
+    /// `polkit-test` — trigger a real polkit request against the shell
+    /// itself so the password dialog pops up (debug/testing).
+    PolkitTest,
     /// `quit` — stop the shell itself.
     Quit,
     /// Anything else (kept raw so relaying stays lossless).
@@ -94,6 +101,9 @@ pub fn parse(line: &str) -> Command {
             Some("close") => PickerAction::Close,
             Some(_) => return Command::Unparsed(line.to_string()),
         }),
+        Some("lock") => Command::Lock,
+        Some("unlock") => Command::Unlock,
+        Some("polkit-test") => Command::PolkitTest,
         Some("quit") => Command::Quit,
         _ => Command::Unparsed(line.to_string()),
     }
@@ -171,5 +181,12 @@ mod tests {
             parse("media bogus"),
             Command::Unparsed("media bogus".into())
         );
+    }
+
+    #[test]
+    fn lock_verbs() {
+        assert_eq!(parse("lock"), Command::Lock);
+        assert_eq!(parse("unlock"), Command::Unlock);
+        assert_eq!(parse("polkit-test"), Command::PolkitTest);
     }
 }

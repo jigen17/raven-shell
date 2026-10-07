@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static LAST_BEAT_MS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_DRAW: AtomicU8 = AtomicU8::new(0);
 
-/// Mark which surface (1 = wallpaper, 2 = picker, 3 = media) is inside a draw.
+/// Mark which surface (1 = wallpaper, 2 = picker, 3 = media, 4 = auth)
+/// is inside a draw.
 pub fn draw(which: u8) -> u8 {
     CURRENT_DRAW.swap(which, Ordering::Relaxed)
 }
@@ -21,6 +22,7 @@ fn draw_label(v: u8) -> &'static str {
         1 => "wallpaper",
         2 => "picker",
         3 => "media",
+        4 => "auth",
         _ => "none",
     }
 }
