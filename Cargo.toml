@@ -65,6 +65,7 @@ zbus = "5"
 # default-features = false drops the `cli` helper (rpassword) we never use.
 pam-client = { version = "0.5", default-features = false }
 futures-util = "0.3"
+futures-channel = "0.3"
 async-io = "2"
 
 [profile.release]

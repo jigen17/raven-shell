@@ -13,6 +13,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 zbus = { workspace  =  true  }
 futures-util = { workspace  =  true }
+futures-channel = { workspace = true }
 async-io = { workspace = true }
 pam-client = { workspace = true }
 log = { workspace = true }

@@ -1,0 +1,8 @@
+[package]
+name = "zbus_tutorial"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread"] }
+zbus = "5.19.0"

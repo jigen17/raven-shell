@@ -5,10 +5,12 @@
 //! layer-surface configuration. raven-gfx never knows about wayland.
 
 pub mod input;
+pub mod layer;
+pub mod lock;
 pub mod output;
 pub mod panel;
 pub mod session_lock;
-
+pub mod window;
 use std::ptr::NonNull;
 
 use raw_window_handle::{
@@ -26,5 +28,8 @@ pub fn raw_handles(conn: &Connection, surface: &WlSurface) -> (RawDisplayHandle,
     let window = WaylandWindowHandle::new(
         NonNull::new(surface.id().as_ptr() as *mut _).expect("live surface"),
     );
-    (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window))
+    (
+        RawDisplayHandle::Wayland(display),
+        RawWindowHandle::Wayland(window),
+    )
 }

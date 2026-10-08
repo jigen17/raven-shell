@@ -18,7 +18,7 @@ use zbus::proxy;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
-use super::{timed, vanished};
+use super::common::{timed, vanished};
 
 pub const UP_SERVICE: &str = "org.freedesktop.UPower";
 const UP_PATH: &str = "/org/freedesktop/UPower";
@@ -70,9 +70,7 @@ pub fn spawn<F>(on_event: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: Fn(PowerEvent) + Send + 'static,
 {
-    std::thread::Builder::new()
-        .name("upower-watcher".into())
-        .spawn(move || async_io::block_on(watch(on_event)))
+    super::common::spawn_thread("upower-watcher", || watch(on_event))
 }
 
 async fn watch<F>(on_event: F)

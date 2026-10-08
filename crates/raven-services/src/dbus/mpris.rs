@@ -22,7 +22,7 @@ use zbus::proxy;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
-use super::{timed, vanished};
+use super::common::{timed, vanished};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// The player interface name — the `PropertiesChanged` arg0 filter at the
@@ -309,9 +309,7 @@ pub fn spawn<F>(on_event: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: Fn(MprisEvent) + Send + 'static,
 {
-    std::thread::Builder::new()
-        .name("mpris-watcher".into())
-        .spawn(move || async_io::block_on(watch(on_event)))
+    super::common::spawn_thread("mpris-watcher", || watch(on_event))
 }
 
 async fn watch<F>(on_event: F)

@@ -79,6 +79,7 @@ enum Phase {
 
 pub struct AuthPanel {
     pub layer: LayerSurface,
+    pub layer_id: raven_wayland::layer::LayerId,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     ctx: Arc<GfxContext>,
@@ -115,7 +116,12 @@ pub struct AuthPanel {
 impl AuthPanel {
     /// Build the surface wrapper and GPU pipeline for `layer`. The wgpu
     /// surface starts at 1×1 until the first configure arrives.
-    pub fn create(conn: &Connection, layer: LayerSurface, req: AuthRequest) -> Result<Self, String> {
+    pub fn create(
+        conn: &Connection,
+        layer: LayerSurface,
+        layer_id: raven_wayland::layer::LayerId,
+        req: AuthRequest,
+    ) -> Result<Self, String> {
         let instance = GfxContext::new_instance();
         let (display, window) = raven_wayland::raw_handles(conn, layer.wl_surface());
         let surface = unsafe { GfxContext::create_surface(&instance, display, window) }
@@ -142,6 +148,7 @@ impl AuthPanel {
         let theme = Theme::dark();
         Ok(Self {
             layer,
+            layer_id,
             surface,
             config,
             ctx,
@@ -315,16 +322,8 @@ impl AuthPanel {
 
     /// A popup's configure echoes the size we asked for; until one arrives
     /// our own per-style card size is the sensible guess.
-    pub fn configure(&mut self, width: u32, height: u32, force: bool) {
-        let (w, h) = if width == 0 || height == 0 {
-            if self.size.0 > 0 {
-                self.size
-            } else {
-                card_size(&self.theme)
-            }
-        } else {
-            (width, height)
-        };
+    pub fn configure(&mut self, size: (u32, u32), force: bool) {
+        let (w, h) = (size.0.max(1), size.1.max(1));
         let rebuild = force
             || !self.configured
             || self.config.width != w

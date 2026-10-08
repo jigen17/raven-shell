@@ -36,7 +36,7 @@ use raven_services::dbus::power::{self, PowerEvent, PowerState};
 use raven_services::{WallpaperConfig, WallpaperService};
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
-use raven_wayland::panel::LayerOpts;
+use raven_wayland::layer::{LayerManager, LayerOpts};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_compositor;
 use smithay_client_toolkit::delegate_keyboard;
@@ -177,6 +177,7 @@ struct Shell {
     seat_state: SeatState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    layers: LayerManager,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     service: WallpaperService,
@@ -430,6 +431,10 @@ fn run() {
         log::info!("thumbnail bake: {} not cached yet", warmup.len());
     }
 
+    let mut layers = LayerManager::new();
+    let wallpaper_id = layers.create(&layer_shell, &compositor, &qh, LayerOpts::fullscreen(Layer::Background, "raven-wallpaper"), None);
+    let wallpaper_layer = layers.surface(wallpaper_id).cloned().expect("wallpaper layer");
+    let wallpaper = Wallpaper::create(wallpaper_layer, wallpaper_id, qh.clone());
     let mut shell = Shell {
         exit: false,
         conn,
@@ -439,6 +444,7 @@ fn run() {
         seat_state,
         compositor,
         layer_shell,
+        layers,
         keyboard: None,
         pointer: None,
         service,
@@ -712,19 +718,17 @@ impl Shell {
 
     fn open_media(&mut self) {
         if self.media.is_none() {
-            let surface = self.compositor.create_surface(&self.qh);
             let mut opts = LayerOpts::popup(Layer::Overlay, "raven-media", media::CARD);
             opts.keyboard = KeyboardInteractivity::Exclusive;
-            let layer = self.layer_shell.create_layer_surface(
-                &self.qh,
-                surface,
-                opts.layer,
-                Some(opts.namespace.as_str()),
-                None,
-            );
-            opts.apply(&layer);
-            layer.commit();
-            match MediaPanel::create(&self.conn, layer) {
+            let id = self
+                .layers
+                .create(&self.layer_shell, &self.compositor, &self.qh, opts, None);
+            let layer = self
+                .layers
+                .surface(id)
+                .cloned()
+                .expect("media layer just created");
+            match MediaPanel::create(&self.conn, layer, id) {
                 Ok(m) => self.media = Some(m),
                 Err(e) => {
                     log::error!("media init failed: {e}");
@@ -775,7 +779,7 @@ impl Shell {
         ) {
             let (w, h) = m.size;
             log::warn!("media bootstrap surface lost/outdated at {w}x{h}");
-            m.configure(w, h, true);
+            m.configure((w, h), true);
             if m.configured {
                 m.paint(&mut list, &self.theme, self.media_state.as_ref());
                 result = m.draw(&list.cmds);
@@ -923,7 +927,7 @@ impl Shell {
 
     /// Release the session lock (drops the surfaces, then unlocks).
     fn unlock(&mut self) {
-        if let Some(mut screen) = self.lock.take() {
+        if let Some(screen) = self.lock.take() {
             screen.unlock();
             log::info!("session unlocked");
         }
@@ -1025,19 +1029,17 @@ impl Shell {
     /// keyboard, so the other panels close.
     fn open_auth(&mut self, req: AuthRequest) {
         if self.auth.is_none() {
-            let surface = self.compositor.create_surface(&self.qh);
             let mut opts = LayerOpts::popup(Layer::Overlay, "raven-auth", auth::card_size(&self.theme));
             opts.keyboard = KeyboardInteractivity::Exclusive;
-            let layer = self.layer_shell.create_layer_surface(
-                &self.qh,
-                surface,
-                opts.layer,
-                Some(opts.namespace.as_str()),
-                None,
-            );
-            opts.apply(&layer);
-            layer.commit();
-            match AuthPanel::create(&self.conn, layer, req.clone()) {
+            let id = self
+                .layers
+                .create(&self.layer_shell, &self.compositor, &self.qh, opts, None);
+            let layer = self
+                .layers
+                .surface(id)
+                .cloned()
+                .expect("auth layer just created");
+            match AuthPanel::create(&self.conn, layer, id, req.clone()) {
                 Ok(a) => self.auth = Some(a),
                 Err(e) => {
                     log::error!("auth dialog init failed: {e}");
@@ -1198,7 +1200,7 @@ impl Shell {
         ) {
             let (w, h) = a.size;
             log::warn!("auth bootstrap surface lost/outdated at {w}x{h}");
-            a.configure(w, h, true);
+            a.configure((w, h), true);
             if a.configured {
                 a.paint(&mut list, &self.theme);
                 result = a.draw(&list.cmds);
@@ -1320,18 +1322,16 @@ impl Shell {
 
     fn open_picker(&mut self) {
         if self.picker.is_none() {
-            let surface = self.compositor.create_surface(&self.qh);
             let mut opts = LayerOpts::fullscreen(Layer::Overlay, "raven-picker");
             opts.keyboard = KeyboardInteractivity::Exclusive;
-            let layer = self.layer_shell.create_layer_surface(
-                &self.qh,
-                surface,
-                opts.layer,
-                Some(opts.namespace.as_str()),
-                None,
-            );
-            opts.apply(&layer);
-            layer.commit();
+            let id = self
+                .layers
+                .create(&self.layer_shell, &self.compositor, &self.qh, opts, None);
+            let layer = self
+                .layers
+                .surface(id)
+                .cloned()
+                .expect("picker layer just created");
             self.picker_gen += 1;
             let gen = self.picker_gen;
             match Picker::create(&self.conn, layer, &self.service) {
@@ -1375,7 +1375,7 @@ impl Shell {
             let (w, h) = p.size;
             let fallback = self.output_size;
             log::warn!("picker bootstrap surface lost/outdated at {w}x{h}");
-            p.configure(w, h, fallback, true);
+            p.configure(fallback, true);
             if p.configured {
                 p.paint(&mut list, &self.theme);
                 result = p.draw(&list.cmds);
@@ -1555,7 +1555,7 @@ impl Shell {
             if !p.configured && p.is_visible() && p.size.0 > 0 {
                 let (w, h) = p.size;
                 let fallback = self.output_size;
-                p.configure(w, h, fallback, true);
+p.configure(fallback, true);
             }
             if (p.needs_redraw || p.is_animating()) && p.configured && !p.frame_pending {
                 p.frame_pending = true;
@@ -1568,7 +1568,7 @@ impl Shell {
             m.advance(dt);
             if !m.configured && m.is_visible() && m.size.0 > 0 {
                 let (w, h) = m.size;
-                m.configure(w, h, true);
+m.configure((w, h), true);
             }
             if (m.needs_redraw || m.is_animating()) && m.configured && !m.frame_pending {
                 m.frame_pending = true;
@@ -1581,7 +1581,7 @@ impl Shell {
             a.advance(dt);
             if !a.configured && a.is_visible() && a.size.0 > 0 {
                 let (w, h) = a.size;
-                a.configure(w, h, true);
+a.configure((w, h), true);
             }
             if (a.needs_redraw || a.is_animating()) && a.configured && !a.frame_pending {
                 a.frame_pending = true;
@@ -1703,7 +1703,7 @@ impl CompositorHandler for Shell {
                             let (w, h) = p.size;
                             let fallback = self.output_size;
                             log::warn!("picker surface lost/outdated at {w}x{h}");
-                            p.configure(w, h, fallback, true);
+p.configure(fallback, true);
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => {
                             log::error!("gpu out of memory, exiting");
@@ -1735,7 +1735,7 @@ impl CompositorHandler for Shell {
                         Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
                             let (w, h) = m.size;
                             log::warn!("media surface lost/outdated at {w}x{h}");
-                            m.configure(w, h, true);
+m.configure((w, h), true);
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => {
                             log::error!("gpu out of memory, exiting");
@@ -1767,7 +1767,7 @@ impl CompositorHandler for Shell {
                         Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
                             let (w, h) = a.size;
                             log::warn!("auth surface lost/outdated at {w}x{h}");
-                            a.configure(w, h, true);
+a.configure((w, h), true);
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => {
                             log::error!("gpu out of memory, exiting");
@@ -1879,7 +1879,7 @@ impl LayerShellHandler for Shell {
         {
             let fallback = self.output_size;
             if let Some(p) = self.picker.as_mut() {
-                p.configure(configure.new_size.0, configure.new_size.1, fallback, false);
+                p.configure(fallback, true);
             }
             self.bootstrap_picker();
         } else if self
@@ -1888,7 +1888,7 @@ impl LayerShellHandler for Shell {
             .is_some_and(|m| m.layer.wl_surface() == layer.wl_surface())
         {
             if let Some(m) = self.media.as_mut() {
-                m.configure(configure.new_size.0, configure.new_size.1, false);
+                m.configure((configure.new_size.0, configure.new_size.1), false);
             }
             self.bootstrap_media();
         } else if self
@@ -1897,7 +1897,9 @@ impl LayerShellHandler for Shell {
             .is_some_and(|a| a.layer.wl_surface() == layer.wl_surface())
         {
             if let Some(a) = self.auth.as_mut() {
-                a.configure(configure.new_size.0, configure.new_size.1, false);
+                let w = configure.new_size.0;
+                let h = configure.new_size.1;
+                a.configure((w, h), false);
             }
             self.bootstrap_auth();
         }

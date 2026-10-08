@@ -62,6 +62,7 @@ struct ArtTex {
 
 pub struct MediaPanel {
     pub layer: LayerSurface,
+    pub layer_id: raven_wayland::layer::LayerId,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     ctx: Arc<GfxContext>,
@@ -84,7 +85,11 @@ pub struct MediaPanel {
 impl MediaPanel {
     /// Build the surface wrapper and GPU pipeline for `layer`. The wgpu
     /// surface starts at 1×1 until the first configure arrives.
-    pub fn create(conn: &Connection, layer: LayerSurface) -> Result<Self, String> {
+    pub fn create(
+        conn: &Connection,
+        layer: LayerSurface,
+        layer_id: raven_wayland::layer::LayerId,
+    ) -> Result<Self, String> {
         let instance = GfxContext::new_instance();
         let (display, window) = raven_wayland::raw_handles(conn, layer.wl_surface());
         let surface = unsafe { GfxContext::create_surface(&instance, display, window) }
@@ -116,6 +121,7 @@ impl MediaPanel {
         let theme = Theme::dark();
         Ok(Self {
             layer,
+            layer_id,
             surface,
             config,
             ctx,
@@ -230,16 +236,8 @@ impl MediaPanel {
     /// A popup's configure echoes the size we asked for; until one arrives
     /// (or if a compositor answers 0×0 forever) our own request is the
     /// sensible guess, unlike the picker which falls back to the output.
-    pub fn configure(&mut self, width: u32, height: u32, force: bool) {
-        let (w, h) = if width == 0 || height == 0 {
-            if self.size.0 > 0 {
-                self.size
-            } else {
-                CARD
-            }
-        } else {
-            (width, height)
-        };
+    pub fn configure(&mut self, size: (u32, u32), force: bool) {
+        let (w, h) = (size.0.max(1), size.1.max(1));
         let rebuild = force
             || !self.configured
             || self.config.width != w

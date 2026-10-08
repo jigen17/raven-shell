@@ -8,24 +8,25 @@ use std::sync::Arc;
 use raven_core::color::Color;
 use raven_core::geometry::Rect;
 use raven_gfx::{configure_surface, pick_present_mode, DrawCmd, DrawList, GfxContext, UiRenderer};
-use smithay_client_toolkit::compositor::{CompositorState, SurfaceData};
-use smithay_client_toolkit::reexports::protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1;
-use smithay_client_toolkit::session_lock::{SessionLock, SessionLockSurface, SessionLockSurfaceData};
+use raven_wayland::lock::{LockId, LockManager};
+use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::session_lock::SessionLock;
 use raven_ui::Theme;
-use raven_wayland::session_lock::{create_lock_surfaces, resolve_lock_size};
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, QueueHandle};
+use wayland_client::Dispatch;
+use smithay_client_toolkit::compositor::SurfaceData;
+use smithay_client_toolkit::reexports::protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1;
+use smithay_client_toolkit::session_lock::SessionLockSurfaceData;
 
 pub struct LockScreen {
-    lock: SessionLock,
-    surfaces: Vec<LockSurface>,
-}
-
-struct LockSurface {
-    sls: SessionLockSurface,
-    /// Lazily built on the first configure — the swapchain needs the size.
-    gfx: Option<Gfx>,
-    size: (u32, u32),
+    manager: LockManager,
+    /// One GPU pipeline per managed surface, created lazily on first
+    /// configure. Parallel in creation order to the manager's entries.
+    gfx: Vec<Option<Gfx>>,
+    /// Ids in creation order so `gfx[i]` pairs with the surface that
+    /// was pushed at the same position.
+    ids: Vec<LockId>,
 }
 
 struct Gfx {
@@ -38,8 +39,9 @@ struct Gfx {
 impl LockScreen {
     pub fn new(lock: SessionLock) -> Self {
         Self {
-            lock,
-            surfaces: Vec::new(),
+            manager: LockManager::new(lock),
+            gfx: Vec::new(),
+            ids: Vec::new(),
         }
     }
 
@@ -52,19 +54,16 @@ impl LockScreen {
         qh: &QueueHandle<D>,
     ) -> usize
     where
-        D: Dispatch<
-                ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
-                SessionLockSurfaceData,
-            > + Dispatch<WlSurface, SurfaceData>
+        D: Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, SessionLockSurfaceData>
+            + Dispatch<WlSurface, SurfaceData>
             + 'static,
     {
-        let created = create_lock_surfaces(&self.lock, compositor, outputs, qh);
+        let created = self.manager.create_surfaces(compositor, outputs, qh);
         let count = created.len();
-        self.surfaces.extend(created.into_iter().map(|sls| LockSurface {
-            sls,
-            gfx: None,
-            size: (0, 0),
-        }));
+        self.ids.extend(created);
+        for _ in 0..count {
+            self.gfx.push(None);
+        }
         count
     }
 
@@ -77,58 +76,71 @@ impl LockScreen {
         fallback: (u32, u32),
         theme: &Theme,
     ) -> bool {
-        for slot in self.surfaces.iter_mut() {
-            if slot.sls.wl_surface() == surface {
-                slot.configure(conn, new_size, fallback, theme);
-                return true;
+        let Some(c) = self.manager.configure(surface, new_size, fallback) else {
+            return false;
+        };
+        let Some(idx) = self.ids.iter().position(|&id| id == c.id) else {
+            return false;
+        };
+        let Some(sls) = self.manager.surface(c.id).cloned() else {
+            return false;
+        };
+        if self.gfx[idx].is_none() {
+            match Gfx::new(conn, &sls) {
+                Ok(g) => self.gfx[idx] = Some(g),
+                Err(e) => {
+                    log::warn!("lock surface init: {e}");
+                    return true;
+                }
             }
         }
-        false
-    }
-
-    /// Drop the surfaces, then release the lock. Order matters: sctk
-    /// unlocks only via this explicit call — dropping a still-locked
-    /// handle destroys without unlocking, which fails secure.
-    pub fn unlock(&mut self) {
-        self.surfaces.clear();
-        self.lock.unlock();
-    }
-}
-
-impl LockSurface {
-    fn configure(
-        &mut self,
-        conn: &Connection,
-        new_size: (u32, u32),
-        fallback: (u32, u32),
-        theme: &Theme,
-    ) {
-        if let Err(e) = self.ensure_gfx(conn) {
-            log::warn!("lock surface init: {e}");
-            return;
-        }
-        let size = resolve_lock_size(new_size, self.size, fallback);
-        self.size = size;
-        let Some(gfx) = self.gfx.as_mut() else {
-            return;
+        let size = c.size;
+        let Some(gfx) = self.gfx[idx].as_mut() else {
+            return true;
         };
         if gfx.config.width != size.0 || gfx.config.height != size.1 {
             gfx.config.width = size.0;
             gfx.config.height = size.1;
             if !configure_surface(&gfx.surface, &gfx.ctx, &mut gfx.config) {
                 log::warn!("lock surface configure skipped (no capabilities)");
-                return;
+                return true;
             }
         }
-        self.draw(theme);
+        draw_one(gfx, size, theme);
+        true
     }
 
-    fn ensure_gfx(&mut self, conn: &Connection) -> Result<(), String> {
-        if self.gfx.is_some() {
-            return Ok(());
+    fn draw_one(gfx: &mut Gfx, size: (u32, u32), theme: &Theme) {
+        let mut list = DrawList::default();
+        paint(&mut list, size, theme);
+        let cmds: &[DrawCmd] = &list.cmds;
+        if let Err(e) = present(gfx, size, cmds) {
+            match e {
+                wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                    if configure_surface(&gfx.surface, &gfx.ctx, &mut gfx.config) {
+                        let _ = present(gfx, size, cmds);
+                    }
+                }
+                wgpu::SurfaceError::OutOfMemory => {
+                    log::error!("lock surface: out of memory");
+                }
+                other => log::warn!("lock surface: {other}"),
+            }
         }
+    }
+
+    /// Drop the surfaces, then release the lock. Order matters: sctk
+    /// unlocks only via this explicit call — dropping a still-locked
+    /// handle destroys without unlocking, which fails secure.
+    pub fn unlock(self) {
+        self.manager.unlock();
+    }
+}
+
+impl Gfx {
+    fn new(conn: &Connection, sls: &smithay_client_toolkit::session_lock::SessionLockSurface) -> Result<Self, String> {
         let instance = GfxContext::new_instance();
-        let (display, window) = raven_wayland::raw_handles(conn, self.sls.wl_surface());
+        let (display, window) = raven_wayland::raw_handles(conn, sls.wl_surface());
         let surface = unsafe { GfxContext::create_surface(&instance, display, window) }
             .map_err(|e| e.to_string())?;
         let ctx = GfxContext::init(instance, &surface, wgpu::PowerPreference::HighPerformance)
@@ -149,35 +161,12 @@ impl LockSurface {
             return Err("surface reports no capabilities".into());
         }
         let ui = UiRenderer::new(ctx.clone(), format);
-        self.gfx = Some(Gfx {
+        Ok(Gfx {
             surface,
             config,
             ctx,
             ui,
-        });
-        Ok(())
-    }
-
-    fn draw(&mut self, theme: &Theme) {
-        let mut list = DrawList::default();
-        paint(&mut list, self.size, theme);
-        let cmds: &[DrawCmd] = &list.cmds;
-        let Some(gfx) = self.gfx.as_mut() else {
-            return;
-        };
-        if let Err(e) = present(gfx, self.size, cmds) {
-            match e {
-                wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
-                    if configure_surface(&gfx.surface, &gfx.ctx, &mut gfx.config) {
-                        let _ = present(gfx, self.size, cmds);
-                    }
-                }
-                wgpu::SurfaceError::OutOfMemory => {
-                    log::error!("lock surface: out of memory");
-                }
-                other => log::warn!("lock surface: {other}"),
-            }
-        }
+        })
     }
 }
 

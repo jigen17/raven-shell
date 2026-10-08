@@ -125,6 +125,7 @@ enum Phase {
 
 pub struct Picker {
     pub layer: LayerSurface,
+    pub layer_id: raven_wayland::layer::LayerId,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     ctx: Arc<GfxContext>,
@@ -205,6 +206,7 @@ impl Picker {
 
         Ok(Self {
             layer,
+            layer_id,
             surface,
             config,
             ctx,
@@ -435,30 +437,16 @@ impl Picker {
         self.hover = None;
     }
 
-    pub fn configure(&mut self, width: u32, height: u32, fallback: (u32, u32), force: bool) {
-        let (fw, fh) = if fallback.0 > 0 && fallback.1 > 0 {
-            fallback
-        } else {
-            (1920, 1080)
-        };
-        let (w, h) = if width == 0 || height == 0 {
-            if self.size.0 == 0 {
-                (fw, fh)
-            } else {
-                self.size
-            }
-        } else {
-            (width, height)
-        };
-        let new_w = w.max(1);
-        let new_h = h.max(1);
+    pub fn configure(&mut self, size: (u32, u32), force: bool) {
+        let w = size.0.max(1);
+        let h = size.1.max(1);
         let rebuild = force
             || !self.configured
-            || self.config.width != new_w
-            || self.config.height != new_h;
+            || self.config.width != w
+            || self.config.height != h;
         self.size = (w, h);
-        self.config.width = new_w;
-        self.config.height = new_h;
+        self.config.width = w;
+        self.config.height = h;
         if rebuild {
             log::info!("picker surface configure {new_w}x{new_h} (force={force})");
             if !raven_gfx::configure_surface(&self.surface, &self.ctx, &mut self.config) {
