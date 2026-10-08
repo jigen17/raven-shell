@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 zbus = { workspace  =  true  }
 futures-util = { workspace  =  true }
 async-io = { workspace = true }
+pam-client = { workspace = true }
 log = { workspace = true }
 notify.workspace = true
 

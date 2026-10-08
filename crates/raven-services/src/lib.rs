@@ -10,6 +10,7 @@
 //! Both sides publish state and change events in the same shape and never
 //! import gfx or wayland, so the UI subscribes identically either way.
 
+pub mod auth;
 pub mod dbus;
 pub mod local;
 pub use local::{ResolvedAnimation, WallpaperConfig, WallpaperService};
