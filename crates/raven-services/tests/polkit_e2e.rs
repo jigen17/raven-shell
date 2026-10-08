@@ -51,6 +51,8 @@ fn recv_prompt(
             Ok(PolkitEvent::ShowPrompt(req)) => return Some(req),
             Ok(PolkitEvent::DismissPrompt { .. }) => continue,
             Ok(PolkitEvent::AuthResult { .. }) => continue,
+            Ok(PolkitEvent::SessionStyle { .. }) => continue,
+            Ok(PolkitEvent::SessionInfo { .. }) => continue,
             Err(_) => return None,
         }
     }

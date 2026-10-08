@@ -31,7 +31,7 @@ use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
 use raven_services::dbus::mpris::{self, MprisEvent, PlayerInfo};
-use raven_services::dbus::polkit::{self, AuthRequest, PolkitEvent, PolkitHandle};
+use raven_services::dbus::polkit::{self, AuthRequest, PolkitEvent, PolkitHandle, SessionHooks};
 use raven_services::dbus::power::{self, PowerEvent, PowerState};
 use raven_services::{WallpaperConfig, WallpaperService};
 use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui};
@@ -103,9 +103,11 @@ fn theme_from(config: &Config) -> Theme {
             Some(Style::Material) => Theme::material(),
             Some(Style::Nothing) => Theme::nothing(),
             Some(Style::OneUi) => Theme::oneui(),
+            Some(Style::MacOs) => Theme::macos(),
+            Some(Style::Rams) => Theme::rams(),
             Some(Style::Default) => Theme::dark(),
             None => {
-                log::warn!("unknown style {name:?} (default|material|nothing|oneui)");
+                log::warn!("unknown style {name:?} (default|material|nothing|oneui|macos|rams)");
                 Theme::dark()
             }
         },
@@ -365,7 +367,15 @@ fn run() {
     let polkit = match polkit::spawn(move |ev| {
         let _ = polkit_tx.send(AppEvent::Polkit(ev));
     }) {
-        Ok((_thread, handle)) => Some(handle),
+        Ok((_thread, handle)) => {
+            if !handle.is_session_registered() {
+                log::warn!(
+                    "polkit: no session registration — only this pid is covered; \
+                     prompts from other apps may not reach the dialog"
+                );
+            }
+            Some(handle)
+        }
         Err(e) => {
             log::warn!("polkit agent: {e}");
             None
@@ -933,7 +943,14 @@ impl Shell {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(|mut child| {
+                // Reap it on exit — this process never wait()s on the main
+                // thread, and an unreaped child lingers as a zombie forever.
+                let _ = std::thread::spawn(move || match child.wait() {
+                    Ok(status) => log::info!("pkcheck: exited ({status})"),
+                    Err(e) => log::warn!("pkcheck: wait failed: {e}"),
+                });
+            })
             .map_err(|e| format!("pkcheck: {e}"))
     }
 
@@ -968,6 +985,11 @@ impl Shell {
                     log::info!("polkit: prompt dismissed ({cookie})");
                     self.close_auth(false);
                 }
+                // Whoever dismissed it (polkitd timeout, another agent)
+                // also ends the helper conversation — nothing waits on it.
+                if let Some(polkit) = self.polkit.as_ref() {
+                    polkit.end_session(&cookie);
+                }
             }
             PolkitEvent::AuthResult { cookie, ok, error } => {
                 if !self.auth.as_ref().is_some_and(|a| a.req.cookie == cookie) {
@@ -982,6 +1004,20 @@ impl Shell {
                     }
                 }
             }
+            PolkitEvent::SessionStyle { cookie, echo_on } => {
+                if self.auth.as_ref().is_some_and(|a| a.req.cookie == cookie) {
+                    if let Some(a) = self.auth.as_mut() {
+                        a.set_response_visible(echo_on);
+                    }
+                }
+            }
+            PolkitEvent::SessionInfo { cookie, text, is_error } => {
+                if self.auth.as_ref().is_some_and(|a| a.req.cookie == cookie) {
+                    if let Some(a) = self.auth.as_mut() {
+                        a.set_supplement(text, is_error);
+                    }
+                }
+            }
         }
     }
 
@@ -990,7 +1026,7 @@ impl Shell {
     fn open_auth(&mut self, req: AuthRequest) {
         if self.auth.is_none() {
             let surface = self.compositor.create_surface(&self.qh);
-            let mut opts = LayerOpts::popup(Layer::Overlay, "raven-auth", auth::CARD);
+            let mut opts = LayerOpts::popup(Layer::Overlay, "raven-auth", auth::card_size(&self.theme));
             opts.keyboard = KeyboardInteractivity::Exclusive;
             let layer = self.layer_shell.create_layer_surface(
                 &self.qh,
@@ -1023,9 +1059,13 @@ impl Shell {
             }
         }
         if let Some(a) = self.auth.as_mut() {
+            a.apply_theme(&self.theme);
             a.set_request(req);
             a.open(&mut self.ui);
         }
+        // Open the helper conversation now so the echo flag and any PAM
+        // messages reach the dialog before the user types.
+        self.begin_auth_session();
         // one overlay owns the keyboard at a time
         if let Some(p) = self.picker.as_mut() {
             p.request_close();
@@ -1034,6 +1074,49 @@ impl Shell {
             m.request_close();
         }
         self.bootstrap_auth();
+    }
+
+    /// Session callbacks that push the conversation's echo flag and PAM
+    /// messages back into the open dialog (as `PolkitEvent`s, cookie-tagged).
+    fn session_hooks(&self, cookie: String) -> SessionHooks {
+        let style_cookie = cookie.clone();
+        let tx = self.app_tx.clone();
+        let on_style = move |echo_on: bool| {
+            let _ = tx.send(AppEvent::Polkit(PolkitEvent::SessionStyle {
+                cookie: style_cookie.clone(),
+                echo_on,
+            }));
+        };
+        let tx = self.app_tx.clone();
+        let on_info = move |text: String, is_error: bool| {
+            let _ = tx.send(AppEvent::Polkit(PolkitEvent::SessionInfo {
+                cookie: cookie.clone(),
+                text,
+                is_error,
+            }));
+        };
+        SessionHooks {
+            on_style: Box::new(on_style),
+            on_info: Box::new(on_info),
+        }
+    }
+
+    /// Open (or restart) the helper conversation for the shown prompt
+    /// under the currently selected identity.
+    fn begin_auth_session(&mut self) {
+        let Some(a) = self.auth.as_ref() else {
+            return;
+        };
+        let Some(identity) = a.selected_identity().cloned() else {
+            log::warn!("polkit: prompt without identities, denying");
+            self.close_auth(true);
+            return;
+        };
+        let cookie = a.req.cookie.clone();
+        let hooks = self.session_hooks(cookie.clone());
+        if let Some(polkit) = self.polkit.as_ref() {
+            polkit.begin_session(&cookie, &identity, hooks);
+        }
     }
 
     /// Close the dialog; `cancel` also releases the held polkit request
@@ -1055,18 +1138,23 @@ impl Shell {
     /// Send the typed password through the agent's helper round-trip; the
     /// dialog freezes until [`PolkitEvent::AuthResult`] comes back.
     fn submit_auth(&mut self, password: String) {
-        let Some((busy, req)) = self.auth.as_ref().map(|a| (a.busy(), a.req.clone())) else {
+        let Some((busy, cookie, identity)) = self.auth.as_ref().map(|a| {
+            (
+                a.busy(),
+                a.req.cookie.clone(),
+                a.selected_identity().cloned(),
+            )
+        }) else {
             return;
         };
         if busy {
             return;
         }
-        let Some(identity) = req.identities.first().cloned() else {
+        let Some(identity) = identity else {
             log::warn!("polkit: prompt without identities, denying");
             self.close_auth(true);
             return;
         };
-        let cookie = req.cookie.clone();
         if !self.polkit.as_ref().is_some_and(|p| p.is_pending(&cookie)) {
             self.close_auth(false);
             return;
@@ -1407,21 +1495,13 @@ impl Shell {
             .pointer
             .map(|(x, y)| Point::new(x, y))
             .unwrap_or(Point::ZERO);
-        let had_input = !self.pending.is_empty();
+        // Input is dispatched but no blanket redraw: each panel marks
+        // itself only when its own state actually changed (hover, focus,
+        // text, selection). An event the active panel ignores must not
+        // repaint the others — or even itself.
         for ev in self.pending.drain(..) {
             if let Some(e) = to_ui(ev, pointer) {
                 self.ui.event(e);
-            }
-        }
-        if had_input {
-            if let Some(p) = self.picker.as_mut() {
-                p.needs_redraw = true;
-            }
-            if let Some(m) = self.media.as_mut() {
-                m.needs_redraw = true;
-            }
-            if let Some(a) = self.auth.as_mut() {
-                a.needs_redraw = true;
             }
         }
 
@@ -1453,6 +1533,9 @@ impl Shell {
             AuthAction::None => {}
             AuthAction::Cancel => self.close_auth(true),
             AuthAction::Submit(pw) => self.submit_auth(pw),
+            // The panel already advanced `selected`; restart the
+            // conversation under the newly selected username.
+            AuthAction::SwitchIdentity => self.begin_auth_session(),
         }
         if let Some(path) = apply {
             self.submit_wallpaper(path, None, None);

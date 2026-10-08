@@ -71,11 +71,20 @@ impl Button {
             list.fill_rect(rect, theme.background.with_alpha(0.4), theme.radius_small);
         }
         let px = theme.font_size;
-        let tw = text::width(&self.label, px);
+        let tw = text::width(&self.label, px, theme.font, text::Weight::Regular);
         let tx = rect.x + (rect.w - tw).max(0.0) * 0.5;
         let ty = rect.y + (rect.h - px * 1.2).max(0.0) * 0.5;
         let color = if self.enabled { theme.text } else { theme.text_dim };
-        text::draw(list, &self.label, tx, ty, px, color);
+        text::draw(
+            list,
+            &self.label,
+            tx,
+            ty,
+            px,
+            color,
+            theme.font,
+            text::Weight::Regular,
+        );
     }
 }
 

@@ -2,10 +2,13 @@
 //!
 //! Draws through raven-gfx; never touches wayland or D-Bus.
 
+pub mod layout;
 pub mod text;
 pub mod theme;
 pub mod widgets;
 
+pub use layout::{Align, Column, Justify, Rectangle, Row, Size, Spacer, Text, Widget};
+pub use text::Weight;
 pub use theme::{Style, Theme};
 pub use widgets::button::{icon_button_bg, Button};
 pub use widgets::list::List;

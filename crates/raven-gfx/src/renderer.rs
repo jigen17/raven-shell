@@ -95,8 +95,21 @@ pub fn configure_surface(
     if !caps.formats.is_empty() && !caps.formats.contains(&config.format) {
         config.format = caps.formats[0];
     }
+    // `Auto` never appears in the capability list, so a panel asking for it
+    // used to land on `caps[0]` — usually `Opaque`, which composites every
+    // transparent pixel as black (the long-standing "alpha renders black"
+    // bug: rounded corners painted black wedges, scrims became solid).
+    // The UI shader accumulates premultiplied output, so prefer exactly that.
     if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&config.alpha_mode) {
-        config.alpha_mode = caps.alpha_modes[0];
+        config.alpha_mode = if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            caps.alpha_modes[0]
+        };
+        log::info!("surface alpha mode -> {:?}", config.alpha_mode);
     }
     surface.configure(&ctx.device, config);
     true

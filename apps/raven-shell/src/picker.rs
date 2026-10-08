@@ -152,6 +152,7 @@ pub struct Picker {
     wheel_acc: f32,
     field: TextInput,
     font_px: f32,
+    font: &'static str,
     pub frame_pending: bool,
     pub needs_redraw: bool,
     flush_wait: f32,
@@ -227,6 +228,7 @@ impl Picker {
             wheel_acc: 0.0,
             field: TextInput::new(SEARCH_ID).placeholder("Search wallpapers"),
             font_px: Theme::dark().font_size,
+            font: Theme::dark().font,
             frame_pending: false,
             needs_redraw: false,
             flush_wait: 0.0,
@@ -314,7 +316,13 @@ impl Picker {
             .iter()
             .position(|it| it.path == self.current);
         self.rebuild_vis(keep);
-        text::prewarm(&mut self.ui_renderer, "Search wallpapers", self.font_px);
+        text::prewarm(
+            &mut self.ui_renderer,
+            "Search wallpapers",
+            self.font_px,
+            self.font,
+            text::Weight::Regular,
+        );
         self.phase = Phase::Opening;
         self.tween = Tween::new(0.0, 1.0, 0.16);
         self.needs_redraw = true;
@@ -323,9 +331,16 @@ impl Picker {
     /// Adopt the shell's theme: the font size drives the search field
     /// (colors flow in through `paint`'s argument); redraw when on screen.
     pub fn apply_theme(&mut self, theme: &Theme) {
-        if self.font_px != theme.font_size {
+        if self.font_px != theme.font_size || self.font != theme.font {
             self.font_px = theme.font_size;
-            text::prewarm(&mut self.ui_renderer, "Search wallpapers", self.font_px);
+            self.font = theme.font;
+            text::prewarm(
+                &mut self.ui_renderer,
+                "Search wallpapers",
+                self.font_px,
+                self.font,
+                text::Weight::Regular,
+            );
         }
         if self.is_visible() {
             self.needs_redraw = true;
@@ -515,12 +530,17 @@ impl Picker {
         }
 
         let g = self.geom();
+        let focus_before = self.field.focused();
+        let hover_before = self.hover;
         let field_focused = ui.is_focused(SEARCH_ID);
         if !field_focused && ui.keys().iter().any(|k| matches!(k, Key::Char(_))) {
             ui.focus(SEARCH_ID);
             log::info!("picker type-to-focus");
         }
         let field_ev = self.field.interact(ui, g.field);
+        if self.field.focused() != focus_before {
+            self.needs_redraw = true;
+        }
         if field_ev != FieldEvent::None {
             log::info!("picker field ev={field_ev:?}");
         }
@@ -606,6 +626,9 @@ impl Picker {
                     break;
                 }
             }
+        }
+        if self.hover != hover_before {
+            self.needs_redraw = true;
         }
 
         if ui.pressed() && !g.panel.contains(ui.pointer) && self.hover.is_none() {
@@ -708,18 +731,18 @@ impl Picker {
         let pw = g.panel.w * self.scale;
         let ph = g.panel.h * self.scale;
         let panel = Rect::new(center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
-        let shadow = raven_gfx::Shadow {
-            offset: [0.0, theme.shadow_lift],
-            blur: theme.shadow_blur,
-            color: fade(theme.shadow_color, op),
-        };
+        // Flat styles (Nothing) ask for no shadow at all.
+        let shadow = theme.shadow_opt().map(|mut s| {
+            s.color = fade(s.color, op);
+            s
+        });
         list.panel(
             panel,
             fade(theme.background.with_alpha(0.94), op),
             theme.radius,
             1.0,
             fade(theme.border, op),
-            Some(shadow),
+            shadow,
         );
         if op > 0.95 {
             self.field.paint(list, theme, g.field);

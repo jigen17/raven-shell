@@ -5,14 +5,14 @@
 //! while the player state itself lives in the shell, polled from the
 //! session bus on the tick.
 //!
-//! v1 paints the card full-bleed opaque: the shell's alpha path still has
-//! the "transparent pixels paint black" bug, so the surface never shows
-//! anything but solid pixels; rounded outer corners and a drop shadow come
-//! back once that's fixed. Pointer input is skipped too — the popup is
-//! small, so surface-local coordinates aren't screen coordinates — and
-//! everything runs from the keyboard plus `raven media`.
+//! v1 painted the card full-bleed opaque while the shell's alpha path had
+//! the "transparent pixels paint black" bug — fixed by preferring the
+//! premultiplied composite mode in `configure_surface`, so the card now
+//! carries the preset's radius and vibrancy like the other panels. Pointer
+//! input is still skipped: the popup is small, so surface-local coordinates
+//! aren't screen coordinates, and everything runs from the keyboard plus
+//! `raven media`.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use raven_core::anim::Tween;
@@ -74,6 +74,7 @@ pub struct MediaPanel {
     scale: f32,
     font_px: f32,
     font_small: f32,
+    font: &'static str,
     pub frame_pending: bool,
     pub needs_redraw: bool,
     flush_wait: f32,
@@ -127,6 +128,7 @@ impl MediaPanel {
             scale: 0.96,
             font_px: theme.font_size,
             font_small: theme.font_size_small,
+            font: theme.font,
             frame_pending: false,
             needs_redraw: false,
             flush_wait: 0.0,
@@ -156,9 +158,13 @@ impl MediaPanel {
 
     /// Adopt the shell's theme; redraw when on screen.
     pub fn apply_theme(&mut self, theme: &Theme) {
-        if self.font_px != theme.font_size || self.font_small != theme.font_size_small {
+        if self.font_px != theme.font_size
+            || self.font_small != theme.font_size_small
+            || self.font != theme.font
+        {
             self.font_px = theme.font_size;
             self.font_small = theme.font_size_small;
+            self.font = theme.font;
             self.prewarm();
         }
         if self.is_visible() {
@@ -329,8 +335,8 @@ impl MediaPanel {
             vw * s,
             vh * s,
         );
-        list.fill_rect(card, fade(theme.background, op), 0.0);
-        list.stroke_rect(card, fade(theme.border, op), 0.0, 1.0);
+        list.fill_rect(card, fade(theme.background.with_alpha(0.94), op), theme.radius);
+        list.stroke_rect(card, fade(theme.border, op), theme.radius, 1.0);
 
         if op <= 0.95 {
             return;
@@ -349,6 +355,8 @@ impl MediaPanel {
             Style::Material => 20.0,
             Style::Nothing => 0.0,
             Style::OneUi => 26.0,
+            Style::MacOs => 10.0,
+            Style::Rams => 4.0,
             Style::Default => theme.radius_small,
         };
         match &self.art {
@@ -362,7 +370,7 @@ impl MediaPanel {
                 list.fill_rect(art, theme.surface, art_r);
                 let note = "\u{266A}";
                 let px = art.w * 0.42;
-                let nw = text::width(note, px);
+                let nw = text::width(note, px, theme.font, text::Weight::Regular);
                 text::draw(
                     list,
                     note,
@@ -370,6 +378,8 @@ impl MediaPanel {
                     art.y + (art.h - px) * 0.55,
                     px,
                     theme.text_dim,
+                    theme.font,
+                    text::Weight::Regular,
                 );
             }
         }
@@ -381,18 +391,45 @@ impl MediaPanel {
         let fsm = self.font_small;
 
         let mut y = pad + 4.0;
-        text::draw(list, &caps(style, &p.identity), tx, y, fsm, theme.text_dim);
+        text::draw(
+            list,
+            &theme.caps(&p.identity),
+            tx,
+            y,
+            fsm,
+            theme.text_dim,
+            theme.font,
+            text::Weight::Regular,
+        );
         y += fsm + 10.0;
         let title = if p.title.is_empty() {
             "Unknown track"
         } else {
             p.title.as_str()
         };
-        text::draw(list, &caps(style, title), tx, y, fs, theme.text);
+        text::draw(
+            list,
+            &theme.caps(title),
+            tx,
+            y,
+            fs,
+            theme.text,
+            theme.font,
+            text::Weight::Regular,
+        );
         y += fs + 8.0;
         let sub = subtitle(p);
         if !sub.is_empty() {
-            text::draw(list, &caps(style, &sub), tx, y, fsm, theme.text_dim);
+            text::draw(
+                list,
+                &theme.caps(&sub),
+                tx,
+                y,
+                fsm,
+                theme.text_dim,
+                theme.font,
+                text::Weight::Regular,
+            );
         }
 
         let value = if p.length_us > 0 {
@@ -421,15 +458,17 @@ impl MediaPanel {
             160.0,
             fsm,
             theme.text_dim,
+            theme.font,
+            text::Weight::Regular,
         );
 
         let bottom = vh - pad - fsm;
         let playing = p.status == "Playing";
-        let status = caps(style, &p.status);
+        let status = theme.caps(&p.status);
         let status_color = if playing { theme.accent } else { theme.text_dim };
         if matches!(style, Style::Material | Style::OneUi) {
             // M3 / One UI status chip: a pill behind the status word
-            let sw = text::width(&status, fsm);
+            let sw = text::width(&status, fsm, theme.font, text::Weight::Regular);
             let ch = fsm + 14.0;
             let bg = if playing {
                 fade(theme.accent, 0.16)
@@ -438,10 +477,19 @@ impl MediaPanel {
             };
             list.fill_rect(Rect::new(tx - 10.0, bottom - 7.0, sw + 22.0, ch), bg, ch * 0.5);
         }
-        text::draw(list, &status, tx, bottom, fsm, status_color);
+        text::draw(
+            list,
+            &status,
+            tx,
+            bottom,
+            fsm,
+            status_color,
+            theme.font,
+            text::Weight::Regular,
+        );
         const HINTS: &str = "space play/pause    n next    p prev    esc close";
-        let hints = caps(style, HINTS);
-        let hw = text::width(&hints, fsm);
+        let hints = theme.caps(HINTS);
+        let hw = text::width(&hints, fsm, theme.font, text::Weight::Regular);
         text::draw(
             list,
             &hints,
@@ -449,13 +497,15 @@ impl MediaPanel {
             bottom,
             fsm,
             theme.text_dim,
+            theme.font,
+            text::Weight::Regular,
         );
     }
 
     fn draw_empty(&self, list: &mut DrawList, theme: &Theme) {
         let (vw, vh) = (self.size.0 as f32, self.size.1 as f32);
-        let msg = caps(theme.style, "No MPRIS player on the session bus");
-        let w = text::width(&msg, self.font_px);
+        let msg = theme.caps("No MPRIS player on the session bus");
+        let w = text::width(&msg, self.font_px, theme.font, text::Weight::Regular);
         text::draw(
             list,
             &msg,
@@ -463,12 +513,11 @@ impl MediaPanel {
             vh * 0.5 - self.font_px - 8.0,
             self.font_px,
             theme.text_dim,
+            theme.font,
+            text::Weight::Regular,
         );
-        let hint = caps(
-            theme.style,
-            "start a player (vlc, mpv, spotify) and it shows up here",
-        );
-        let hw = text::width(&hint, self.font_small);
+        let hint = theme.caps("start a player (vlc, mpv, spotify) and it shows up here");
+        let hw = text::width(&hint, self.font_small, theme.font, text::Weight::Regular);
         text::draw(
             list,
             &hint,
@@ -476,12 +525,14 @@ impl MediaPanel {
             vh * 0.5 + 8.0,
             self.font_small,
             theme.text_dim,
+            theme.font,
+            text::Weight::Regular,
         );
     }
 
     fn prewarm(&mut self) {
-        text::prewarm(&mut self.ui_renderer, PREWARM, self.font_px);
-        text::prewarm(&mut self.ui_renderer, PREWARM, self.font_small);
+        text::prewarm(&mut self.ui_renderer, PREWARM, self.font_px, self.font, text::Weight::Regular);
+        text::prewarm(&mut self.ui_renderer, PREWARM, self.font_small, self.font, text::Weight::Regular);
     }
 
     /// Present one frame; returns false if the surface was lost (caller reconfigures).
@@ -520,15 +571,6 @@ fn subtitle(p: &PlayerInfo) -> String {
         (false, true) => artists,
         (true, false) => p.album.clone(),
         (true, true) => String::new(),
-    }
-}
-
-/// Nothing OS renders its chrome in caps; other styles pass text through.
-fn caps(style: Style, s: &str) -> Cow<'_, str> {
-    if style == Style::Nothing {
-        Cow::Owned(s.to_uppercase())
-    } else {
-        Cow::Borrowed(s)
     }
 }
 

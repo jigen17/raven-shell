@@ -13,7 +13,6 @@
 
 pub mod audio;
 pub mod bluetooth;
-pub mod brightness;
 pub mod mpris;
 pub mod network;
 pub mod notifications;
