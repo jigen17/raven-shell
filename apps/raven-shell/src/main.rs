@@ -30,6 +30,7 @@ use raven_config::{Config, ConfigWatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
+use raven_services::auth::{spawn as pam_spawn, PamEvent, PamHandle, PamResult};
 use raven_services::dbus::mpris::{self, MprisEvent, PlayerInfo};
 use raven_services::dbus::polkit::{self, AuthRequest, PolkitEvent, PolkitHandle, SessionHooks};
 use raven_services::dbus::power::{self, PowerEvent, PowerState};
@@ -66,6 +67,7 @@ use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_s
 use wayland_client::{Connection, QueueHandle};
 
 use lock::LockScreen;
+use lock::Action as LockAction;
 use auth::{Action as AuthAction, AuthPanel};
 use wallpaper::Wallpaper;
 
@@ -87,12 +89,14 @@ usage:
 
 /// Everything that arrives off the main paths and funnels into the shell
 /// through one calloop channel — config reloads, then the event-driven
-/// D-Bus watchers (MPRIS players, UPower, polkit prompts).
+/// D-Bus watchers (MPRIS players, UPower, polkit prompts), and the
+/// session lock's PAM attempt.
 enum AppEvent {
     Config(Config),
     Mpris(MprisEvent),
     Power(PowerEvent),
     Polkit(PolkitEvent),
+    Pam(PamEvent),
 }
 
 /// The configured `style` preset with the user's `[theme]` overrides
@@ -105,13 +109,12 @@ fn theme_from(config: &Config) -> Theme {
             Some(Style::OneUi) => Theme::oneui(),
             Some(Style::MacOs) => Theme::macos(),
             Some(Style::Rams) => Theme::rams(),
-            Some(Style::Default) => Theme::dark(),
             None => {
-                log::warn!("unknown style {name:?} (default|material|nothing|oneui|macos|rams)");
-                Theme::dark()
+                log::warn!("unknown style {name:?} (material|nothing|oneui|macos|rams)");
+                Theme::material()
             }
         },
-        None => Theme::dark(),
+        None => Theme::material(),
     };
     let patch = &config.theme;
     if let Some(v) = patch.background {
@@ -209,6 +212,13 @@ struct Shell {
     /// `lock` received over IPC — engaged on the next tick, after the
     /// route has already replied "ok".
     want_lock: bool,
+    /// The lockscreen's PAM attempt, `Some` from submit until the verdict
+    /// arrives. The screen stays up either way.
+    lock_pam: Option<PamHandle>,
+    /// PAM events, forwarded into `app_tx` by one thread started at boot
+    /// (`auth::spawn` hands out a plain mpsc sender, the loop wants
+    /// `AppEvent`s).
+    pam_tx: std::sync::mpsc::Sender<PamEvent>,
     /// Active player (`media_players` first, Playing > Paused > Stopped):
     /// what the media card paints. Kept current by watcher events alone.
     media_state: Option<PlayerInfo>,
@@ -327,9 +337,22 @@ fn run() {
             Event::Msg(AppEvent::Mpris(ev)) => shell.on_mpris(ev),
             Event::Msg(AppEvent::Power(ev)) => shell.on_power(ev),
             Event::Msg(AppEvent::Polkit(ev)) => shell.on_polkit(ev),
+            Event::Msg(AppEvent::Pam(ev)) => shell.on_pam(ev),
             Event::Closed => log::warn!("app event channel closed"),
         })
         .expect("app event source");
+    // PAM results (the lockscreen's unlock attempts) ride the same
+    // channel: one forwarder, created once, that turns each `PamEvent`
+    // into an `AppEvent` for the loop.
+    let (pam_tx, pam_rx) = std::sync::mpsc::channel::<PamEvent>();
+    let pam_fwd_tx = app_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(ev) = pam_rx.recv() {
+            if pam_fwd_tx.send(AppEvent::Pam(ev)).is_err() {
+                break;
+            }
+        }
+    });
     let config_watch = {
         let cfg_tx = app_tx.clone();
         match raven_config::watch(&config_path, move |cfg| {
@@ -406,7 +429,6 @@ fn run() {
     let qh = event_queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("wlr-layer-shell");
-    let wallpaper = Wallpaper::create(&compositor, &layer_shell, &qh);
     WaylandSource::new(conn.clone(), event_queue)
         .insert(handle.clone())
         .expect("wayland source");
@@ -463,6 +485,8 @@ fn run() {
         session_lock_state,
         lock: None,
         want_lock: false,
+        lock_pam: None,
+        pam_tx,
         media_state: None,
         media_players: Vec::new(),
         media_pos_anchor: (Instant::now(), 0),
@@ -522,8 +546,15 @@ fn route(shell: &mut Shell, line: &str) -> Route {
             Route::Respond("ok\n".into())
         }
         Command::Unlock => {
-            shell.unlock();
-            Route::Respond("ok\n".into())
+            // The lockscreen's own PAM success unlocks unconditionally;
+            // this escape hatch exists for break-glass recovery (a shell
+            // started without it cannot be talked out of a lock over IPC).
+            if std::env::var_os("RAVEN_UNLOCK_BYPASS").is_some() {
+                shell.unlock();
+                Route::Respond("ok\n".into())
+            } else {
+                Route::Respond("err: set RAVEN_UNLOCK_BYPASS=1 to unlock over IPC\n".into())
+            }
         }
         Command::PolkitTest => match shell.polkit_test() {
             Ok(()) => Route::Respond("ok\n".into()),
@@ -919,7 +950,15 @@ impl Shell {
         match self.session_lock_state.lock(&self.qh) {
             Ok(session_lock) => {
                 log::info!("session lock requested");
-                self.lock = Some(LockScreen::new(session_lock));
+                let mut screen = LockScreen::new(session_lock, self.qh.clone());
+                // The lock surfaces get their own GPU contexts and can't
+                // reach the wallpaper's textures — blur its CPU copy now,
+                // while nothing is on screen yet.
+                let seed = self.wallpaper.backdrop_seed();
+                let t = Instant::now();
+                screen.set_backdrop(seed);
+                log::info!("lock backdrop ready in {}ms", t.elapsed().as_millis());
+                self.lock = Some(screen);
             }
             Err(e) => log::warn!("session lock: {e}"),
         }
@@ -927,9 +966,59 @@ impl Shell {
 
     /// Release the session lock (drops the surfaces, then unlocks).
     fn unlock(&mut self) {
+        self.lock_pam = None;
         if let Some(screen) = self.lock.take() {
             screen.unlock();
             log::info!("session unlocked");
+        }
+    }
+
+    /// Enter on the lockscreen: run the typed password through PAM on a
+    /// worker — the card shows the busy line until the verdict arrives.
+    fn submit_lock(&mut self, password: String) {
+        let Some(user) = self.lock.as_ref().map(|s| s.user().to_string()) else {
+            return;
+        };
+        if self.lock_pam.as_ref().is_some_and(|h| h.is_running()) {
+            return;
+        }
+        if let Some(screen) = self.lock.as_mut() {
+            screen.set_busy(true);
+        }
+        // "login": the generic local service every distro ships — the
+        // lockers ship their own PAM file, we don't install one.
+        self.lock_pam = Some(pam_spawn(user, password, "login", self.pam_tx.clone()));
+        log::info!("lock: pam attempt started");
+    }
+
+    /// PAM events for the lockscreen. Prompts are already answered (the
+    /// password went into the worker with the spawn), info lines land on
+    /// the card, and the verdict either unlocks or comes back as an error.
+    fn on_pam(&mut self, ev: PamEvent) {
+        log::info!("lock: pam event {ev:?}");
+        match ev {
+            PamEvent::Prompt { .. } => {}
+            PamEvent::Info { text, is_error } => {
+                if let Some(screen) = self.lock.as_mut() {
+                    screen.set_message(text, is_error);
+                }
+            }
+            PamEvent::Done { result } => {
+                self.lock_pam = None;
+                if matches!(result, Ok(PamResult::Success)) {
+                    log::info!("lock: password accepted");
+                    self.unlock();
+                    return;
+                }
+                let Some(screen) = self.lock.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(PamResult::Failed) => screen.auth_failed(),
+                    Ok(PamResult::MaxTries) => screen.auth_error("Too many attempts"),
+                    _ => screen.auth_error("Authentication unavailable"),
+                }
+            }
         }
     }
 
@@ -1334,7 +1423,7 @@ impl Shell {
                 .expect("picker layer just created");
             self.picker_gen += 1;
             let gen = self.picker_gen;
-            match Picker::create(&self.conn, layer, &self.service) {
+            match Picker::create(&self.conn, layer, id, &self.service) {
                 Ok(mut p) => {
                     p.gen = gen;
                     p.apply_theme(&self.theme);
@@ -1484,7 +1573,8 @@ impl Shell {
         let picker_visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
         let media_visible = self.media.as_ref().is_some_and(|m| m.is_visible());
         let auth_visible = self.auth.as_ref().is_some_and(|a| a.is_visible());
-        if !picker_visible && !media_visible && !auth_visible {
+        let lock_active = self.lock.is_some();
+        if !picker_visible && !media_visible && !auth_visible && !lock_active {
             self.pending.clear();
             return;
         }
@@ -1506,12 +1596,18 @@ impl Shell {
         }
 
         // The visible overlay owns the keys; opening one closes the other,
-        // so only one can be mid-animation at any moment.
+        // so only one can be mid-animation at any moment. The session lock
+        // outranks all of them: it is covering every surface beneath it.
         let mut media_action: Option<MediaAction> = None;
         let mut auth_action = AuthAction::None;
+        let mut lock_action = LockAction::None;
         let mut request_close = false;
         let mut apply: Option<PathBuf> = None;
-        if auth_visible {
+        if lock_active {
+            if let Some(l) = self.lock.as_mut() {
+                lock_action = l.interact(&mut self.ui, &self.theme);
+            }
+        } else if auth_visible {
             if let Some(a) = self.auth.as_mut() {
                 auth_action = a.interact(&mut self.ui);
             }
@@ -1537,6 +1633,9 @@ impl Shell {
             // conversation under the newly selected username.
             AuthAction::SwitchIdentity => self.begin_auth_session(),
         }
+        if let LockAction::Submit(password) = lock_action {
+            self.submit_lock(password);
+        }
         if let Some(path) = apply {
             self.submit_wallpaper(path, None, None);
             request_close = true;
@@ -1554,8 +1653,7 @@ impl Shell {
             p.advance(dt);
             if !p.configured && p.is_visible() && p.size.0 > 0 {
                 let (w, h) = p.size;
-                let fallback = self.output_size;
-p.configure(fallback, true);
+                p.configure((w, h), true);
             }
             if (p.needs_redraw || p.is_animating()) && p.configured && !p.frame_pending {
                 p.frame_pending = true;
@@ -1581,7 +1679,7 @@ m.configure((w, h), true);
             a.advance(dt);
             if !a.configured && a.is_visible() && a.size.0 > 0 {
                 let (w, h) = a.size;
-a.configure((w, h), true);
+                a.configure((w, h), true);
             }
             if (a.needs_redraw || a.is_animating()) && a.configured && !a.frame_pending {
                 a.frame_pending = true;
@@ -1589,6 +1687,10 @@ a.configure((w, h), true);
                 a.layer.wl_surface().frame(&self.qh, surface);
                 a.layer.commit();
             }
+        }
+        // The lock draws only from frame callbacks, same as the panels.
+        if let Some(l) = self.lock.as_mut() {
+            l.pump();
         }
     }
 }
@@ -1681,6 +1783,14 @@ impl CompositorHandler for Shell {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        // The lock outranks every panel — it is covering all of them.
+        if self
+            .lock
+            .as_mut()
+            .is_some_and(|l| l.handle_frame(surface, &self.theme))
+        {
+            return;
+        }
         if self.wallpaper.wl_surface() == surface {
             if self.wallpaper.on_frame() {
                 self.exit = true;
@@ -1793,6 +1903,7 @@ a.configure((w, h), true);
         output: &wl_output::WlOutput,
     ) {
         let mine = self.wallpaper.wl_surface() == surface
+            || self.lock.as_ref().is_some_and(|l| l.owns(surface))
             || self
                 .picker
                 .as_ref()
@@ -1822,36 +1933,37 @@ a.configure((w, h), true);
 
 impl LayerShellHandler for Shell {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if self.wallpaper.wl_surface() == layer.wl_surface() {
+        // One manager lookup routes every layer; ids stay stable even if
+        // the manager drops an entry before this callback runs.
+        let Some(id) = self.layers.id_of(layer) else {
+            log::warn!("closed for an unmanaged layer surface");
+            return;
+        };
+        if id == self.wallpaper.layer_id {
             log::info!("wallpaper surface closed by compositor, exiting");
             self.exit = true;
-        } else if self
-            .picker
-            .as_ref()
-            .is_some_and(|p| p.layer.wl_surface() == layer.wl_surface())
-        {
+        } else if self.picker.as_ref().is_some_and(|p| p.layer_id == id) {
             log::info!("picker surface closed by compositor");
-            self.picker = None;
-        } else if self
-            .media
-            .as_ref()
-            .is_some_and(|m| m.layer.wl_surface() == layer.wl_surface())
-        {
+            if let Some(p) = self.picker.take() {
+                self.layers.remove(p.layer_id);
+            }
+        } else if self.media.as_ref().is_some_and(|m| m.layer_id == id) {
             log::info!("media surface closed by compositor");
-            self.media = None;
-        } else if self
-            .auth
-            .as_ref()
-            .is_some_and(|a| a.layer.wl_surface() == layer.wl_surface())
-        {
+            if let Some(m) = self.media.take() {
+                self.layers.remove(m.layer_id);
+            }
+        } else if self.auth.as_ref().is_some_and(|a| a.layer_id == id) {
             log::info!("auth surface closed by compositor");
             // The request is still held — deny it rather than leave
             // polkitd waiting on our reply.
             if let Some(a) = self.auth.take() {
+                self.layers.remove(a.layer_id);
                 if let Some(polkit) = &self.polkit {
                     polkit.cancel(&a.req.cookie);
                 }
             }
+        } else {
+            self.layers.remove(id);
         }
     }
 
@@ -1863,43 +1975,42 @@ impl LayerShellHandler for Shell {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if self.wallpaper.wl_surface() == layer.wl_surface() {
-            let (w, h) = configure.new_size;
-            let fallback = self.output_size;
+        // The manager resolves 0-sized configures per axis (client picks)
+        // against the last known size and the output, so every panel here
+        // gets a never-zero size to render at.
+        let Some(id) = self.layers.id_of(layer) else {
+            log::debug!("configure for an unmanaged layer surface");
+            return;
+        };
+        let fallback = self.output_size;
+        let Some(size) = self
+            .layers
+            .configure(layer, configure.new_size, fallback)
+            .map(|c| c.size)
+        else {
+            return;
+        };
+
+        if id == self.wallpaper.layer_id {
             let initial = self
                 .wallpaper
-                .configure(conn, w, h, fallback, &mut self.service);
+                .configure(conn, size.0, size.1, fallback, &mut self.service);
             if let Some(path) = initial {
                 self.submit_wallpaper(path, None, None);
             }
-        } else if self
-            .picker
-            .as_ref()
-            .is_some_and(|p| p.layer.wl_surface() == layer.wl_surface())
-        {
-            let fallback = self.output_size;
+        } else if self.picker.as_ref().is_some_and(|p| p.layer_id == id) {
             if let Some(p) = self.picker.as_mut() {
-                p.configure(fallback, true);
+                p.configure(size, true);
             }
             self.bootstrap_picker();
-        } else if self
-            .media
-            .as_ref()
-            .is_some_and(|m| m.layer.wl_surface() == layer.wl_surface())
-        {
+        } else if self.media.as_ref().is_some_and(|m| m.layer_id == id) {
             if let Some(m) = self.media.as_mut() {
-                m.configure((configure.new_size.0, configure.new_size.1), false);
+                m.configure(size, false);
             }
             self.bootstrap_media();
-        } else if self
-            .auth
-            .as_ref()
-            .is_some_and(|a| a.layer.wl_surface() == layer.wl_surface())
-        {
+        } else if self.auth.as_ref().is_some_and(|a| a.layer_id == id) {
             if let Some(a) = self.auth.as_mut() {
-                let w = configure.new_size.0;
-                let h = configure.new_size.1;
-                a.configure((w, h), false);
+                a.configure(size, false);
             }
             self.bootstrap_auth();
         }

@@ -11,6 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::{Instant, UNIX_EPOCH};
 
+pub mod ops;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("couldn't open {path}: {source}")]

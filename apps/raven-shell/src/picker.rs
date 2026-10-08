@@ -165,6 +165,7 @@ impl Picker {
     pub fn create(
         conn: &Connection,
         layer: LayerSurface,
+        layer_id: raven_wayland::layer::LayerId,
         service: &WallpaperService,
     ) -> Result<Self, String> {
         let instance = GfxContext::new_instance();
@@ -229,8 +230,8 @@ impl Picker {
             hover: None,
             wheel_acc: 0.0,
             field: TextInput::new(SEARCH_ID).placeholder("Search wallpapers"),
-            font_px: Theme::dark().font_size,
-            font: Theme::dark().font,
+            font_px: Theme::material().font_size,
+            font: Theme::material().font,
             frame_pending: false,
             needs_redraw: false,
             flush_wait: 0.0,
@@ -448,7 +449,7 @@ impl Picker {
         self.config.width = w;
         self.config.height = h;
         if rebuild {
-            log::info!("picker surface configure {new_w}x{new_h} (force={force})");
+            log::info!("picker surface configure {w}x{h} (force={force})");
             if !raven_gfx::configure_surface(&self.surface, &self.ctx, &mut self.config) {
                 log::warn!("picker configure skipped (surface lost, no capabilities)");
                 return;

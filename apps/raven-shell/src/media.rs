@@ -118,7 +118,7 @@ impl MediaPanel {
             config.format
         );
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
-        let theme = Theme::dark();
+        let theme = Theme::material();
         Ok(Self {
             layer,
             layer_id,
@@ -355,7 +355,6 @@ impl MediaPanel {
             Style::OneUi => 26.0,
             Style::MacOs => 10.0,
             Style::Rams => 4.0,
-            Style::Default => theme.radius_small,
         };
         match &self.art {
             Some(a) => {
@@ -598,7 +597,7 @@ fn fade(c: Color, opacity: f32) -> Color {
 
 /// UV window that fills the destination box by cropping the source
 /// (center-crop, like `background-size: cover`).
-fn cover_uv(aspect: f32, dw: f32, dh: f32) -> [f32; 4] {
+pub(crate) fn cover_uv(aspect: f32, dw: f32, dh: f32) -> [f32; 4] {
     let da = dw / dh.max(1.0);
     if da > aspect {
         let dv = (1.0 - aspect / da) * 0.5;

@@ -814,7 +814,7 @@ mod tests {
                 other => panic!("expected a rect, got {other:?}"),
             }
         };
-        let cast = shadow_of(&Theme::dark());
+        let cast = shadow_of(&Theme::material());
         assert!(cast[3] > 0.0, "the default style casts a shadow");
         assert_eq!(
             shadow_of(&Theme::nothing()),

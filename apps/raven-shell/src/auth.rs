@@ -145,7 +145,7 @@ impl AuthPanel {
             return Err("surface reports no capabilities".into());
         }
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
-        let theme = Theme::dark();
+        let theme = Theme::material();
         Ok(Self {
             layer,
             layer_id,
@@ -631,7 +631,7 @@ impl AuthPanel {
                     .width(Size::Fixed(chip_w))
                     .height(Size::Fixed(30.0))
                     .fill(hex("#e8def8"))
-                    .radius(15.0)
+                    .radius(12.0)
                     .child(
                         Text::new(action)
                             .size(13.0)
@@ -888,7 +888,7 @@ impl AuthPanel {
         let font = theme.font;
         let (h, row) = match theme.style {
             Style::Material => {
-                let cancel_w = text::width("Cancel", 15.0, font, Weight::Semibold) + 44.0;
+                let cancel_w = text::width("Cancel", 16.0, font, Weight::Bold) + 56.0;
                 (
                     56.0,
                     Row::new()
@@ -901,9 +901,9 @@ impl AuthPanel {
                                 .radius(28.0)
                                 .child(
                                     Text::new("Cancel")
-                                        .size(15.0)
+                                        .size(16.0)
                                         .color(theme.accent)
-                                        .weight(Weight::Semibold)
+                                        .weight(Weight::Bold)
                                         .font(font)
                                         .align(Align::Center),
                                 ),
@@ -916,9 +916,9 @@ impl AuthPanel {
                                 .fill(theme.accent)
                                 .child(
                                     Text::new("Authenticate")
-                                        .size(15.0)
+                                        .size(16.0)
                                         .color(Color::WHITE)
-                                        .weight(Weight::Semibold)
+                                        .weight(Weight::Bold)
                                         .font(font)
                                         .align(Align::Center),
                                 ),
@@ -1161,7 +1161,7 @@ fn prewarm_jobs(theme: &Theme, fs: f32, fsm: f32) -> Vec<(&'static str, Weight, 
             (font, Weight::Semibold, 12.0),
             (font, Weight::Regular, 20.0),
             (font, Weight::Regular, 15.0),
-            (font, Weight::Semibold, 15.0),
+            (font, Weight::Bold, 16.0),
             (font, Weight::Regular, fsm),
         ],
         Style::Nothing => vec![
@@ -1195,7 +1195,7 @@ const ERROR: Color = Color::new(0.94, 0.33, 0.31, 1.0);
 
 /// Hex color literal at the use-site — the per-mockup extras the theme
 /// tokens don't carry.
-fn hex(s: &str) -> Color {
+pub(crate) fn hex(s: &str) -> Color {
     Color::parse(s).unwrap()
 }
 
@@ -1228,9 +1228,9 @@ fn friendly_error(e: &str) -> String {
 /// The password field as a tree leaf: a fixed-height slot the layout
 /// positions; the field's own state (caret, focus, value) stays in the
 /// panel — the tree only borrows it for the frame.
-struct Field<'a> {
-    input: &'a TextInput,
-    h: f32,
+pub(crate) struct Field<'a> {
+    pub(crate) input: &'a TextInput,
+    pub(crate) h: f32,
 }
 
 impl Widget for Field<'_> {
@@ -1450,7 +1450,7 @@ fn laptop(list: &mut DrawList, cx: f32, cy: f32, w: f32, c: Color) {
 }
 
 /// A padlock: stroked shackle arc, then the body over its bottom.
-fn lock(list: &mut DrawList, bx: f32, by: f32, bs: f32, c: Color) {
+pub(crate) fn lock(list: &mut DrawList, bx: f32, by: f32, bs: f32, c: Color) {
     let lw = bs * 0.34;
     let lx = bx + (bs - lw) * 0.5;
     let body_y = by + bs * 0.46;

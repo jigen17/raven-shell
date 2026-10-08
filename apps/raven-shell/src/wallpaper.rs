@@ -11,10 +11,7 @@ use raven_decode::DecodedImage;
 use raven_gfx::{GfxContext, Renderer};
 use raven_ipc::Response;
 use raven_services::{ResolvedAnimation, WallpaperService};
-use raven_wayland::panel::LayerOpts;
-
-use smithay_client_toolkit::compositor::CompositorState;
-use smithay_client_toolkit::shell::wlr_layer::{Layer, LayerShell, LayerSurface};
+use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, QueueHandle};
@@ -23,6 +20,7 @@ use crate::Shell;
 
 pub struct Wallpaper {
     layer: LayerSurface,
+    pub layer_id: raven_wayland::layer::LayerId,
     qh: QueueHandle<Shell>,
     width: u32,
     height: u32,
@@ -30,6 +28,10 @@ pub struct Wallpaper {
     frame_pending: bool,
     renderer: Option<Renderer>,
     current: Option<PathBuf>,
+    /// A downscaled copy of the current wallpaper, kept CPU-side for the
+    /// session lock: the lock surface has no access to this surface's GPU
+    /// textures, and must paint its own blurred backdrop from pixels.
+    backdrop_seed: Option<Arc<DecodedImage>>,
     /// A decoded wallpaper that arrived before the first configure.
     pending_decoded: Option<(PathBuf, DecodedImage)>,
     /// When the outstanding frame callback was requested (starvation clock).
@@ -39,26 +41,21 @@ pub struct Wallpaper {
 
 impl Wallpaper {
     pub fn create(
-        compositor: &CompositorState,
-        layer_shell: &LayerShell,
-        qh: &QueueHandle<Shell>,
+        layer: LayerSurface,
+        layer_id: raven_wayland::layer::LayerId,
+        qh: QueueHandle<Shell>,
     ) -> Self {
-        let surface = compositor.create_surface(qh);
-        let opts = LayerOpts::fullscreen(Layer::Background, "raven-wallpaper");
-        let layer = layer_shell.create_layer_surface(
-            qh, surface, opts.layer, Some(opts.namespace.as_str()), None,
-        );
-        opts.apply(&layer);
-        layer.commit();
         Self {
             layer,
-            qh: qh.clone(),
+            layer_id,
+            qh,
             width: 0,
             height: 0,
             configured: false,
             frame_pending: false,
             renderer: None,
             current: None,
+            backdrop_seed: None,
             pending_decoded: None,
             requested_at: Instant::now(),
             draw_errs: 0,
@@ -269,6 +266,12 @@ impl Wallpaper {
         mode: Option<u32>,
         origin: Option<[f32; 2]>,
     ) -> Response {
+        // Keep a small CPU copy for the lockscreen backdrop while the full
+        // image is still in hand — it is never decoded again later.
+        self.backdrop_seed = Some(Arc::new(raven_decode::ops::downscale(
+            &img,
+            raven_decode::ops::BACKDROP_W,
+        )));
         if self.renderer.is_none() {
             self.pending_decoded = Some((path, img));
             return Response::Ok;
@@ -325,5 +328,10 @@ impl Wallpaper {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".into()),
         )
+    }
+
+    /// The downscaled current wallpaper, for a lockscreen backdrop.
+    pub fn backdrop_seed(&self) -> Option<Arc<DecodedImage>> {
+        self.backdrop_seed.clone()
     }
 }

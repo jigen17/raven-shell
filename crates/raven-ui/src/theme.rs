@@ -1,19 +1,19 @@
-//! Colors, spacing, radii and widget style tokens: a dark default plus
-//! named presets selected with `style = "..."` in config.toml. Any `[theme]`
-//! overrides still apply on top of whichever preset is chosen.
+//! Colors, spacing, radii and widget style tokens: Material as the
+//! default plus named presets selected with `style = "..."` in
+//! config.toml. Any `[theme]` overrides still apply on top of whichever
+//! preset is chosen.
 
 use std::borrow::Cow;
 
 use raven_core::color::Color;
 use raven_gfx::Shadow;
 
-/// Named look presets for the shell.
+/// Named look presets for the shell. Material is the default preset —
+/// the `style` key exists to opt into one of the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
-    /// The original raven dark theme.
-    Default,
     /// Material You (M3): lavender tonal surfaces, purple primary,
-    /// extra-soft 20px corners — the pastel Google look.
+    /// extra-soft 20px corners — the pastel Google look. The default.
     Material,
     /// Nothing OS: pure black, white text, red accent, sharp corners,
     /// caps lock everywhere.
@@ -32,8 +32,9 @@ impl Style {
     /// Accepted `style` values (aliases included); `None` = unknown.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "default" | "dark" => Some(Self::Default),
-            "material" | "material-you" | "materialyou" => Some(Self::Material),
+            "default" | "dark" | "material" | "material-you" | "materialyou" => {
+                Some(Self::Material)
+            }
             "nothing" => Some(Self::Nothing),
             "oneui" | "one-ui" | "samsung" => Some(Self::OneUi),
             "macos" | "mac" | "mac-os" | "osx" | "apple" => Some(Self::MacOs),
@@ -75,31 +76,6 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn dark() -> Self {
-        Self {
-            style: Style::Default,
-            background: Color::parse("#14161c").unwrap(),
-            surface: Color::parse("#1e222c").unwrap(),
-            surface_hover: Color::parse("#2a3040").unwrap(),
-            surface_active: Color::parse("#38415a").unwrap(),
-            accent: Color::parse("#7aa2f7").unwrap(),
-            text: Color::parse("#c8cfdc").unwrap(),
-            text_dim: Color::parse("#6b7385").unwrap(),
-            border: Color::parse("#ffffff14").unwrap(),
-            shadow_color: Color::new(0.0, 0.0, 0.0, 0.45),
-            radius: 14.0,
-            radius_small: 8.0,
-            gap: 10.0,
-            padding: 16.0,
-            shadow_blur: 28.0,
-            shadow_lift: 10.0,
-            font_size: 15.0,
-            font_size_small: 12.0,
-            font: "",
-            font_display: "",
-        }
-    }
-
     /// Material You light — M3 baseline purple scheme: pastel tonal
     /// surfaces, #6750a4 primary, extra-soft 20px corners.
     pub fn material() -> Self {
@@ -286,7 +262,7 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::dark()
+        Self::material()
     }
 }
 
@@ -296,7 +272,7 @@ mod tests {
 
     #[test]
     fn presets_declare_their_style() {
-        assert_eq!(Theme::dark().style, Style::Default);
+        assert_eq!(Theme::default().style, Style::Material);
         assert_eq!(Theme::material().style, Style::Material);
         assert_eq!(Theme::nothing().style, Style::Nothing);
         assert_eq!(Theme::oneui().style, Style::OneUi);
@@ -306,8 +282,8 @@ mod tests {
 
     #[test]
     fn style_names_and_aliases_parse() {
-        assert_eq!(Style::parse("default"), Some(Style::Default));
-        assert_eq!(Style::parse("dark"), Some(Style::Default));
+        assert_eq!(Style::parse("default"), Some(Style::Material));
+        assert_eq!(Style::parse("dark"), Some(Style::Material));
         assert_eq!(Style::parse("material"), Some(Style::Material));
         assert_eq!(Style::parse("material-you"), Some(Style::Material));
         assert_eq!(Style::parse("nothing"), Some(Style::Nothing));
@@ -370,7 +346,6 @@ mod tests {
 
     #[test]
     fn styled_presets_expose_a_shadow_or_none() {
-        assert!(Theme::dark().shadow_opt().is_some());
         assert!(Theme::material().shadow_opt().is_some());
         assert!(Theme::macos().shadow_opt().is_some());
         assert!(Theme::oneui().shadow_opt().is_some());
@@ -399,6 +374,6 @@ mod tests {
         let [r, g, b, _] = t.background.to_rgba8();
         assert!(u16::from(r) + u16::from(g) + u16::from(b) > 300, "light bg");
         assert!(t.radius >= 28.0, "One UI loves big corners");
-        assert!(t.font_size > Theme::dark().font_size, "bigger type");
+        assert!(t.font_size > Theme::material().font_size, "bigger type");
     }
 }
