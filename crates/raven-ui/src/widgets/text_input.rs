@@ -206,27 +206,65 @@ impl TextInput {
         }
     }
 
-    /// M3 filled field: floating label over the value, tonal fill, one
-    /// accent underline — the Material Expressive mockup's password box.
-    /// Short rects (a search bar) fall back to a single line.
+    /// M3 filled field, copied from the mockup: `h64 · radius 28 ·
+    /// #ECE6F0 · padding 0 24 · border-bottom 2px accent`, with the 12/600
+    /// accent label stacked over the 20px 4px-tracked value. The pair
+    /// reads as one centered block; empty, the label sits where the value
+    /// will (nothing is ever horizontally centered).
     fn paint_material(&self, list: &mut DrawList, theme: &Theme, rect: Rect) {
         list.fill_rect(rect, theme.surface_hover, 28.0);
         let font = theme.font;
         if rect.h >= 56.0 {
-            // Two-line: label pinned top-left, value under it.
-            text::draw(
-                list,
-                &self.placeholder,
-                rect.x + 24.0,
-                rect.y + 9.0,
-                12.0,
-                theme.accent,
-                font,
-                text::Weight::Semibold,
-            );
-            let vy = rect.y + rect.h * 0.45;
-            self.draw_value(list, theme, rect.x + 24.0, vy, 20.0);
+            const TRACK: f32 = 4.0;
+            let (label_h, value_h) = (12.0 * 1.25, 20.0 * 1.25);
+            if self.text.is_empty() {
+                let y = rect.y + (rect.h - label_h) * 0.5;
+                text::draw(
+                    list,
+                    &self.placeholder,
+                    rect.x + 24.0,
+                    y,
+                    12.0,
+                    theme.accent,
+                    font,
+                    text::Weight::Semibold,
+                );
+            } else {
+                let y0 = rect.y + ((rect.h - (label_h + value_h)) * 0.5).max(0.0);
+                text::draw(
+                    list,
+                    &self.placeholder,
+                    rect.x + 24.0,
+                    y0,
+                    12.0,
+                    theme.accent,
+                    font,
+                    text::Weight::Semibold,
+                );
+                let vy = y0 + label_h;
+                let shown: String = if self.secret {
+                    "•".repeat(self.text.chars().count())
+                } else {
+                    self.text.clone()
+                };
+                let vw = text::width_tracked(&shown, 20.0, font, text::Weight::Regular, TRACK);
+                text::draw_tracked(
+                    list,
+                    &shown,
+                    rect.x + 24.0,
+                    vy,
+                    20.0,
+                    theme.text,
+                    font,
+                    text::Weight::Regular,
+                    TRACK,
+                );
+                if self.focused {
+                    self.draw_caret(list, theme, rect.x + 24.0 + vw, vy, 20.0);
+                }
+            }
         } else {
+            // Short rects (a search bar) fall back to a single line.
             let line_y = rect.y + (rect.h - 15.0 * 1.2).max(0.0) * 0.5;
             if self.text.is_empty() {
                 text::draw(
@@ -256,52 +294,64 @@ impl TextInput {
         );
     }
 
-    /// Nothing's outlined capsule: label left, oversized value flush
-    /// right, white hairline on black.
+    /// Nothing's outlined capsule, per the mockup: 1.5px white pill,
+    /// tracked `PASSWORD` left (11px ls1 grey), the value right in the
+    /// display face at 22px ls5.
     fn paint_nothing(&self, list: &mut DrawList, theme: &Theme, rect: Rect) {
         list.stroke_rect(rect, theme.text, 28.0, 1.5);
         let cy = rect.y + (rect.h - 11.0 * 1.25).max(0.0) * 0.5;
-        text::draw(
+        let label = theme.caps(&self.placeholder);
+        let lw = text::width_tracked(&label, 11.0, theme.font, text::Weight::Regular, 1.0);
+        text::draw_tracked(
             list,
-            &theme.caps(&self.placeholder),
+            &label,
             rect.x + 22.0,
             cy,
             11.0,
             theme.text_dim,
             theme.font,
             text::Weight::Regular,
+            1.0,
         );
-        let vs = (rect.h * 0.4).clamp(16.0, 24.0);
-        let right = rect.x + rect.w - 22.0;
-        let vy = rect.y + (rect.h - vs * 1.2).max(0.0) * 0.5;
         if !self.text.is_empty() {
             let shown: String = if self.secret {
                 "•".repeat(self.text.chars().count())
             } else {
                 self.text.clone()
             };
-            let vw = text::width(&shown, vs, theme.font, text::Weight::Regular);
-            let vx = (right - vw).max(rect.x + 22.0);
-            text::draw(
+            let vfont = if theme.font_display.is_empty() {
+                theme.font
+            } else {
+                theme.font_display
+            };
+            const VS: f32 = 22.0;
+            const TRACK: f32 = 5.0;
+            let right = rect.x + rect.w - 22.0;
+            let vw = text::width_tracked(&shown, VS, vfont, text::Weight::Bold, TRACK);
+            let vx = (right - vw).max(rect.x + 22.0 + lw + 8.0);
+            text::draw_tracked(
                 list,
                 &shown,
                 vx,
-                vy,
-                vs,
+                cy,
+                VS,
                 theme.text,
-                theme.font,
-                text::Weight::Regular,
+                vfont,
+                text::Weight::Bold,
+                TRACK,
             );
             if self.focused {
-                self.draw_caret(list, theme, vx + vw + 2.0, vy, vs);
+                self.draw_caret(list, theme, vx + vw, cy, VS);
             }
         }
     }
 
     /// macOS: the group container lives in the card tree — this draws
-    /// only the row's contents (label left, value right).
+    /// only the row's contents: `Password` left, the 2px-tracked value
+    /// flush right, both at 13px.
     fn paint_macos(&self, list: &mut DrawList, theme: &Theme, rect: Rect) {
         let px = 13.0;
+        const TRACK: f32 = 2.0;
         let cy = rect.y + (rect.h - px * 1.25).max(0.0) * 0.5;
         text::draw(
             list,
@@ -320,9 +370,9 @@ impl TextInput {
             } else {
                 self.text.clone()
             };
-            let vw = text::width(&shown, px, theme.font, text::Weight::Regular);
+            let vw = text::width_tracked(&shown, px, theme.font, text::Weight::Regular, TRACK);
             let vx = (right - vw).max(rect.x + 14.0);
-            text::draw(
+            text::draw_tracked(
                 list,
                 &shown,
                 vx,
@@ -331,15 +381,17 @@ impl TextInput {
                 theme.text,
                 theme.font,
                 text::Weight::Regular,
+                TRACK,
             );
             if self.focused {
-                self.draw_caret(list, theme, vx + vw + 2.0, cy, px);
+                self.draw_caret(list, theme, vx + vw, cy, px);
             }
         }
     }
 
-    /// Rams: the Braun spec-sheet box — paper fill, a stronger grey
-    /// hairline, 2px corners.
+    /// Rams: the Braun spec-sheet box — `#F7F5F0` fill, the stronger grey
+    /// hairline, 2px corners, an 18px 4px-tracked value at 14px inset
+    /// (the PASSWORD label lives outside the box, in the card tree).
     fn paint_rams(&self, list: &mut DrawList, theme: &Theme, rect: Rect) {
         let border = if self.focused {
             theme.accent
@@ -347,21 +399,42 @@ impl TextInput {
             rams_field_border()
         };
         list.panel(rect, theme.surface, 2.0, 1.0, border, None);
-        let px = theme.font_size;
-        let line_y = rect.y + (rect.h - px * 1.2).max(0.0) * 0.5;
+        const PX: f32 = 18.0;
+        const TRACK: f32 = 4.0;
+        let line_y = rect.y + (rect.h - PX * 1.25).max(0.0) * 0.5;
         if self.text.is_empty() {
             text::draw(
                 list,
                 &self.placeholder,
                 rect.x + 14.0,
                 line_y,
-                px,
+                PX,
                 theme.text_dim,
                 theme.font,
                 text::Weight::Regular,
             );
         } else {
-            self.draw_secret_or_plain(list, theme, rect.x + 14.0, line_y, px);
+            let shown: String = if self.secret {
+                "•".repeat(self.text.chars().count())
+            } else {
+                self.text.clone()
+            };
+            let x = rect.x + 14.0;
+            let vw = text::width_tracked(&shown, PX, theme.font, text::Weight::Regular, TRACK);
+            text::draw_tracked(
+                list,
+                &shown,
+                x,
+                line_y,
+                PX,
+                theme.text,
+                theme.font,
+                text::Weight::Regular,
+                TRACK,
+            );
+            if self.focused {
+                self.draw_caret(list, theme, x + vw, line_y, PX);
+            }
         }
     }
 

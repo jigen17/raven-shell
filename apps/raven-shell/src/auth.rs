@@ -37,9 +37,10 @@ const SWITCH_ID: u64 = 0xa017_0002;
 /// Bottom-right key hints, one line — the neutral card only.
 const HINTS: &str = "enter authenticate    esc cancel";
 
-/// Index of the password field inside the neutral/material/nothing top
-/// group — [`AuthPanel::interact`] finds the field's hit area by walking
-/// the same tree the paint uses.
+/// Index of the password field inside the neutral/nothing top group —
+/// [`AuthPanel::interact`] finds the field's hit area by walking the
+/// same tree the paint uses. Material nests title+body, so its field is
+/// child 3 (see `field_rect`).
 const FIELD_INDEX: usize = 4;
 
 /// The popup size the compositor is asked for, per preset. The neutral
@@ -111,6 +112,9 @@ pub struct AuthPanel {
     /// A live `PAM_ERROR_MSG` / `PAM_TEXT_INFO` line for the status slot
     /// (Quickshell's `supplementaryMessage`).
     supplement: Option<(String, bool)>,
+    /// Last size we asked the compositor for — `layer.set_size` fires
+    /// only when the content's shape changes (status slot appearing).
+    wanted: (u32, u32),
 }
 
 impl AuthPanel {
@@ -146,6 +150,7 @@ impl AuthPanel {
         }
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
         let theme = Theme::material();
+        let wanted = card_size(&theme);
         Ok(Self {
             layer,
             layer_id,
@@ -171,6 +176,7 @@ impl AuthPanel {
             error: None,
             selected: 0,
             supplement: None,
+            wanted,
         })
     }
 
@@ -243,6 +249,7 @@ impl AuthPanel {
         self.phase = Phase::Opening;
         self.tween = Tween::new(0.0, 1.0, 0.16);
         self.prewarm();
+        self.sync_size();
         self.needs_redraw = true;
         ui.focus(FIELD_ID);
     }
@@ -258,7 +265,8 @@ impl AuthPanel {
             .set_placeholder(if theme.style == Style::Rams { "" } else { "Password" });
         // The reused surface was created for whatever card size was up
         // the first time — restate the size so a style switch resizes it.
-        let (w, h) = card_size(&self.theme);
+        let (w, h) = self.desired_size();
+        self.wanted = (w, h);
         self.layer.set_size(w, h);
         self.layer.commit();
         self.prewarm();
@@ -277,6 +285,9 @@ impl AuthPanel {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        if matches!(self.phase, Phase::Opening | Phase::Open) {
+            self.sync_size();
+        }
         match self.phase {
             Phase::Opening => {
                 self.opacity = self.tween.advance(dt);
@@ -406,6 +417,51 @@ impl AuthPanel {
             vw * self.scale,
             vh * self.scale,
         )
+    }
+
+    /// Material fits its content instead of the fixed table size: the
+    /// mockup's rhythm (icon, 20-gap, title, 10-gap, body, chip, field,
+    /// 20-gap, buttons) plus the status slot only when it will say
+    /// something — that's how the card lands on the mockup's ~471px.
+    fn material_height(&self) -> u32 {
+        let theme = &self.theme;
+        let lines = |s: &str, px: f32, w: f32, weight: text::Weight| {
+            text::wrap(s, px, w, theme.font, weight).len().max(1) as f32
+        };
+        let title_h = 32.0 * 1.25 * lines("Authentication required", 32.0, 376.0, Weight::Heavy);
+        let body_h = 16.0 * 1.25 * lines(&self.req.message, 16.0, 376.0, Weight::Regular);
+        let status_h = if self.status_string(theme).is_empty() {
+            0.0
+        } else {
+            8.0 + self.font_small * 1.25
+        };
+        let content = 88.0 + 20.0 + title_h + 10.0 + body_h + 20.0 + 30.0 + 20.0 + 64.0
+            + 20.0
+            + 56.0
+            + status_h;
+        (content + 64.0).round() as u32
+    }
+
+    /// The size to ask the compositor for: Material measures its tree,
+    /// every other preset keeps the fixed table.
+    fn desired_size(&self) -> (u32, u32) {
+        if matches!(self.theme.style, Style::Material) {
+            let (w, _) = card_size(&self.theme);
+            (w, self.material_height())
+        } else {
+            card_size(&self.theme)
+        }
+    }
+
+    /// Restate the surface size when the content changed shape (busy or
+    /// error row appeared, style switched) — one send per change.
+    fn sync_size(&mut self) {
+        let want = self.desired_size();
+        if want != self.wanted {
+            self.wanted = want;
+            self.layer.set_size(want.0, want.1);
+            self.layer.commit();
+        }
     }
 
     /// Where the selected user is drawn — the clickable identity target
@@ -545,15 +601,23 @@ impl AuthPanel {
                 let inner = body.child_at(0).expect("body column");
                 let rects = inner.place(body.place(groups[1])[0]);
                 let content_col = inner.child_at(0).expect("content column");
-                content_col.place(rects[0])[3]
+                let col = content_col.place(rects[0]);
+                let group = content_col.child_at(2).expect("label group");
+                group.place(col[2])[1]
             }
             _ => {
-                // Neutral, Material and Nothing share the skeleton:
-                // outer column → top group → [.., field, ..].
+                // Neutral and Nothing keep the five-child top group; the
+                // Material text block nests title+body, so its field sits
+                // one slot earlier.
                 let outer = root.child_widget().expect("outer column");
                 let groups = outer.place(content[0]);
                 let top = outer.child_at(0).expect("top group");
-                top.place(groups[0])[FIELD_INDEX]
+                let idx = if matches!(self.theme.style, Style::Material) {
+                    3
+                } else {
+                    FIELD_INDEX
+                };
+                top.place(groups[0])[idx]
             }
         }
     }
@@ -612,19 +676,25 @@ impl AuthPanel {
             .gap(20.0)
             .child(Icon { side: 88.0 })
             .child(
-                Text::new("Authentication required")
-                    .size(32.0)
-                    .color(theme.text)
-                    .weight(Weight::Heavy)
-                    .font(theme.font)
-                    .wrap(376.0),
-            )
-            .child(
-                Text::new(self.req.message.as_str())
-                    .size(16.0)
-                    .color(theme.text_dim)
-                    .font(theme.font)
-                    .wrap(376.0),
+                // The mockup hugs title→body at 10px while everything
+                // else keeps the 20px rhythm.
+                Column::new()
+                    .gap(10.0)
+                    .child(
+                        Text::new("Authentication required")
+                            .size(32.0)
+                            .color(theme.text)
+                            .weight(Weight::Heavy)
+                            .font(theme.font)
+                            .wrap(376.0),
+                    )
+                    .child(
+                        Text::new(self.req.message.as_str())
+                            .size(16.0)
+                            .color(theme.text_dim)
+                            .font(theme.font)
+                            .wrap(376.0),
+                    ),
             )
             .child(
                 Rectangle::new()
@@ -645,14 +715,14 @@ impl AuthPanel {
                 input: &self.field,
                 h: 64.0,
             });
-        let bottom = Column::new()
-            .gap(8.0)
-            .child(self.buttons(theme))
-            .child(
-                Text::new(self.status_string(theme))
-                    .size(fsm)
-                    .color(self.status_color(theme)),
-            );
+        let mut bottom = Column::new().gap(8.0).child(self.buttons(theme));
+        // The mockup has no status row — only render the slot when there
+        // is something to say (busy/error/extra identities).
+        let status = self.status_string(theme);
+        if !status.is_empty() {
+            bottom = bottom
+                .child(Text::new(status).size(fsm).color(self.status_color(theme)));
+        }
         Column::new()
             .justify(Justify::SpaceBetween)
             .child(top)
@@ -744,7 +814,7 @@ impl AuthPanel {
             .child(
                 Rectangle::new()
                     .width(Size::Parent)
-                    .height(Size::Fixed(89.0))
+                    .height(Size::Fixed(73.0))
                     .fill(theme.surface)
                     .radius(12.0)
                     .child(
@@ -753,7 +823,7 @@ impl AuthPanel {
                                 key: "User Name".into(),
                                 val: who,
                                 px: 13.0,
-                                h: 44.0,
+                                h: 36.0,
                                 pad: 14.0,
                                 key_w: None,
                                 top_rule: false,
@@ -772,7 +842,7 @@ impl AuthPanel {
                             )
                             .child(Field {
                                 input: &self.field,
-                                h: 44.0,
+                                h: 36.0,
                             }),
                     ),
             );
@@ -850,16 +920,24 @@ impl AuthPanel {
                     }),
             )
             .child(
-                Text::new("PASSWORD")
-                    .size(11.0)
-                    .color(theme.text_dim)
-                    .weight(Weight::Bold)
-                    .font(theme.font),
-            )
-            .child(Field {
-                input: &self.field,
-                h: 44.0,
-            });
+                // The mockup labels the field from outside with a 6px
+                // hang — nest label+field so the 20px body gap doesn't
+                // swallow it.
+                Column::new()
+                    .gap(6.0)
+                    .child(
+                        Text::new("PASSWORD")
+                            .size(11.0)
+                            .color(theme.text_dim)
+                            .weight(Weight::Bold)
+                            .font(theme.font)
+                            .tracking(1.5),
+                    )
+                    .child(Field {
+                        input: &self.field,
+                        h: 44.0,
+                    }),
+            );
         let bottom = Column::new()
             .gap(8.0)
             .child(self.buttons(theme))
@@ -1384,21 +1462,21 @@ impl Widget for Icon {
         let (cx, cy) = (x + s * 0.5, y + s * 0.5);
         match theme.style {
             Style::Material => {
-                // Squircle + laptop + credential badge (lock over the
-                // accent circle, ringed in the card's own background).
-                list.fill_rect(Rect::new(x, y, s, s), hex("#d0bcff"), s * 0.30);
-                laptop(list, cx, cy - s * 0.04, s * 0.36, hex("#381e72"));
-                let bs = (s * 0.40).min(36.0);
-                let bx = x + s - bs - 4.0;
-                let by = y + s - bs - 4.0;
-                list.stroke_rect(
-                    Rect::new(bx - 3.0, by - 3.0, bs + 6.0, bs + 6.0),
-                    theme.background,
-                    (bs + 6.0) * 0.5,
-                    4.0,
+                // Mockup: organic #D0BCFF blob with the stroked suitcase,
+                // the credential badge hanging at right:0 bottom:-2 of the
+                // 96px container (so it overhangs the 88px blob by 8/2).
+                list.fill_rect(Rect::new(x, y, s, s), hex("#d0bcff"), s * 0.45);
+                suitcase(list, cx, cy, s * 0.5, hex("#381e72"));
+                let bs = 36.0;
+                let bx = x + s - bs + 8.0;
+                let by = y + s - bs + 2.0;
+                list.fill_rect(Rect::new(bx, by, bs, bs), theme.background, bs * 0.5);
+                list.fill_rect(
+                    Rect::new(bx + 4.0, by + 4.0, bs - 8.0, bs - 8.0),
+                    theme.accent,
+                    (bs - 8.0) * 0.5,
                 );
-                list.fill_rect(Rect::new(bx, by, bs, bs), theme.accent, bs * 0.5);
-                lock(list, bx, by, bs, Color::WHITE);
+                lock(list, bx + 10.0, by + 10.0, 16.0, Color::WHITE);
             }
             Style::Nothing => {
                 // White outlined circle, the red dot top-right.
@@ -1446,6 +1524,40 @@ fn laptop(list: &mut DrawList, cx: f32, cy: f32, w: f32, c: Color) {
         Rect::new(cx - sw * 0.62, cy + sh * 0.45, sw * 1.24, sh * 0.18),
         c,
         sh * 0.09,
+    );
+}
+
+/// The Material mockup's trunk/suitcase: a stroked 24-unit viewBox —
+/// lid arc over the body, a latch dot and a handle line — scaled to `w`.
+fn suitcase(list: &mut DrawList, cx: f32, cy: f32, w: f32, c: Color) {
+    let k = w / 24.0;
+    let sw = 1.6 * k;
+    let px = |v: f32| cx + (v - 12.0) * k;
+    let py = |v: f32| cy + (v - 12.0) * k;
+    // Lid: rounded top over the body's top edge (their strokes coincide).
+    list.stroke_rect(
+        Rect::new(px(5.0), py(4.5), 14.0 * k, 8.5 * k),
+        c,
+        2.0 * k,
+        sw,
+    );
+    // Body.
+    list.stroke_rect(
+        Rect::new(px(3.0), py(13.0), 18.0 * k, 7.0 * k),
+        c,
+        2.0 * k,
+        sw,
+    );
+    // Latch dot + handle line.
+    list.fill_rect(
+        Rect::new(px(7.5) - 0.6 * k, py(16.5) - 0.6 * k, 1.2 * k, 1.2 * k),
+        c,
+        0.6 * k,
+    );
+    list.fill_rect(
+        Rect::new(px(12.0), py(16.5) - 0.8 * k, 5.0 * k, 1.6 * k),
+        c,
+        0.0,
     );
 }
 

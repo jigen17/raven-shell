@@ -43,6 +43,8 @@ raw-window-handle = "0.6"
 pollster = "0.4"
 image = "0.25"
 bytemuck = { version = "1", features = ["derive"] }
+# SVG rasterizing for launcher icons (resvg re-exports usvg + tiny-skia)
+resvg = "0.48.1"
 
 # text
 fontdue = "0.8"

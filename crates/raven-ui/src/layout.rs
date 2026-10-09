@@ -135,6 +135,7 @@ pub struct Text<'a> {
     weight: crate::text::Weight,
     font: Option<&'static str>,
     wrap_w: Option<f32>,
+    tracking: f32,
 }
 
 impl<'a> Text<'a> {
@@ -147,6 +148,7 @@ impl<'a> Text<'a> {
             weight: crate::text::Weight::Regular,
             font: None,
             wrap_w: None,
+            tracking: 0.0,
         }
     }
 
@@ -182,6 +184,12 @@ impl<'a> Text<'a> {
     /// many lines as the wrap needs (hard breaks honored).
     pub fn wrap(mut self, w: f32) -> Self {
         self.wrap_w = Some(w);
+        self
+    }
+
+    /// Letter spacing in px after each glyph (the mockups' tracked labels).
+    pub fn tracking(mut self, px: f32) -> Self {
+        self.tracking = px;
         self
     }
 
@@ -231,13 +239,13 @@ impl Widget for Text<'_> {
             } else {
                 line.to_string()
             };
-            let tw = text::width(&content, px, family, self.weight);
+            let tw = text::width_tracked(&content, px, family, self.weight, self.tracking);
             let x = match self.align {
                 Align::Start => area.x,
                 Align::Center => area.x + (area.w - tw) * 0.5,
                 Align::End => area.x + (area.w - tw).max(0.0),
             };
-            text::draw(
+            text::draw_tracked(
                 list,
                 &content,
                 x,
@@ -246,6 +254,7 @@ impl Widget for Text<'_> {
                 color,
                 family,
                 self.weight,
+                self.tracking,
             );
         }
     }

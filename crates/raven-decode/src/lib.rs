@@ -54,6 +54,74 @@ pub fn decode_path(path: impl AsRef<Path>) -> Result<DecodedImage, DecodeError> 
     })
 }
 
+/// Icon decode: raster formats straight through, SVG rasterized with resvg
+/// (modern icon themes are mostly scalable). Longest side fits `max`,
+/// alpha kept intact — unlike thumbnails this must not flatten over black.
+pub fn decode_icon(path: impl AsRef<Path>, max: u32) -> Result<DecodedImage, DecodeError> {
+    let path = path.as_ref();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return svg_icon(path, max);
+    }
+    let img = open_any(path)
+        .map_err(|source| DecodeError::Image {
+            path: path.display().to_string(),
+            source,
+        })?
+        .thumbnail(max, max)
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Ok(DecodedImage {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Render an SVG into an RGBA8 buffer, un-premultiplying what tiny-skia
+/// hands back — the UI shader blends straight alpha.
+fn svg_icon(path: &Path, max: u32) -> Result<DecodedImage, DecodeError> {
+    let bad = |msg: String| DecodeError::Image {
+        path: path.display().to_string(),
+        source: image::ImageError::IoError(std::io::Error::other(msg)),
+    };
+    let data = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default())
+        .map_err(|e| bad(e.to_string()))?;
+    let size = tree.size();
+    let (w0, h0) = (size.width(), size.height());
+    if !(w0.is_finite() && h0.is_finite() && w0 > 0.0 && h0 > 0.0) {
+        return Err(bad("empty svg".into()));
+    }
+    let scale = max as f32 / w0.max(h0);
+    let width = (w0 * scale).round().max(1.0) as u32;
+    let height = (h0 * scale).round().max(1.0) as u32;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(width, height).ok_or(bad("pixmap alloc".into()))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = (px[0] as u32 * 255 / a) as u8;
+            px[1] = (px[1] as u32 * 255 / a) as u8;
+            px[2] = (px[2] as u32 * 255 / a) as u8;
+        }
+    }
+    Ok(DecodedImage {
+        rgba,
+        width,
+        height,
+    })
+}
+
 /// Decode and downscale so the longest side fits in `max` px — for UI
 /// thumbnails. Composited over black: transparent source pixels must show
 /// as opaque black, not punch through whatever sits behind the thumb.
@@ -169,5 +237,63 @@ fn flatten_over_black(rgba: &mut [u8]) {
             px[2] = (px[2] as u32 * a / 255) as u8;
             px[3] = 255;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("raven-decode-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn svg_icon_renders_scaled_and_straight() {
+        let dir = scratch("svg");
+        let p = dir.join("wide.svg");
+        std::fs::write(
+            &p,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        let img = decode_icon(&p, 128).expect("svg decode");
+        assert_eq!((img.width, img.height), (128, 64));
+        assert_eq!(&img.rgba[0..4], &[255, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_icon_unpremultiplies_transparency() {
+        let dir = scratch("svg-alpha");
+        let p = dir.join("half.svg");
+        std::fs::write(
+            &p,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0000ff" fill-opacity="0.5"/></svg>"##,
+        )
+        .unwrap();
+        let img = decode_icon(&p, 8).expect("svg decode");
+        let px = &img.rgba[0..4];
+        // premultiplied blue-over-nothing -> straight alpha, full blue
+        assert!((127..=128).contains(&px[3]), "alpha {}", px[3]);
+        assert!(px[2] >= 254, "blue {}", px[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_icon_downscales_and_keeps_alpha() {
+        let dir = scratch("png");
+        let p = dir.join("big.png");
+        let mut buf = vec![0u8; 256 * 64 * 4];
+        for px in buf.as_chunks_mut::<4>().0 {
+            *px = [10, 20, 30, 128];
+        }
+        image::save_buffer(&p, &buf, 256, 64, image::ColorType::Rgba8).unwrap();
+        let img = decode_icon(&p, 128).expect("png decode");
+        assert_eq!((img.width, img.height), (128, 32));
+        assert_eq!(&img.rgba[0..4], &[10, 20, 30, 128]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

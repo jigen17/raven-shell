@@ -442,6 +442,16 @@ fn font_roots() -> Vec<PathBuf> {
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
         roots.push(PathBuf::from(manifest).join("../../assets/fonts"));
     }
+    // The shell runs from whatever directory the compositor started it
+    // in (usually $HOME) — resolve against the binary too so packaged
+    // and nested runs find the faces instead of silently falling back
+    // to DejaVu with different metrics.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.join("../../assets/fonts"));
+            roots.push(dir.join("assets/fonts"));
+        }
+    }
     roots
 }
 
@@ -462,6 +472,17 @@ thread_local! {
 
 /// Advance width of one line in px at `px` font size.
 pub fn width(text: &str, px: f32, family: &str, weight: Weight) -> f32 {
+    width_tracked(text, px, family, weight, 0.0)
+}
+
+/// CSS-style letter spacing: `track` px added after every glyph advance.
+pub fn width_tracked(
+    text: &str,
+    px: f32,
+    family: &str,
+    weight: Weight,
+    track: f32,
+) -> f32 {
     with(|st| {
         let mut pen = 0.0;
         let mut prev: Option<char> = None;
@@ -475,7 +496,7 @@ pub fn width(text: &str, px: f32, family: &str, weight: Weight) -> f32 {
             if let Some(p) = prev {
                 pen += st.kern(p, ch, px, family, weight);
             }
-            pen += g.advance;
+            pen += g.advance + track;
             prev = Some(ch);
         }
         pen
@@ -559,6 +580,22 @@ pub fn draw(
     family: &str,
     weight: Weight,
 ) {
+    draw_tracked(list, text, x, y, px, color, family, weight, 0.0)
+}
+
+/// [`draw`] with `track` px of letter spacing after every glyph.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracked(
+    list: &mut DrawList,
+    text: &str,
+    x: f32,
+    y: f32,
+    px: f32,
+    color: Color,
+    family: &str,
+    weight: Weight,
+    track: f32,
+) {
     with(|st| {
         let Some(tex) = st.tex else {
             if !st.no_tex_logged {
@@ -592,7 +629,7 @@ pub fn draw(
             if g.w > 0.0 && g.h > 0.0 {
                 list.glyph(tex, Rect::new(pen + g.left, baseline - g.top, g.w, g.h), g.uv, color);
             }
-            pen += g.advance;
+            pen += g.advance + track;
             prev = Some(ch);
         }
     });

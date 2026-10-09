@@ -13,6 +13,9 @@ use raven_decode::DecodedImage;
 /// Longest thumbnail side — matches the picker card art.
 pub const THUMB_MAX: u32 = 640;
 
+/// Longest icon side — drawn at ~64 logical px, 128 covers hidpi.
+pub const ICON_MAX: u32 = 128;
+
 /// One piece of slow work handed to a worker.
 pub enum Job {
     Wallpaper {
@@ -38,6 +41,12 @@ pub enum Job {
         key: u64,
         url: String,
     },
+    /// Launcher app icon: PNG/SVG straight from the icon themes.
+    Icon {
+        gen: u32,
+        idx: usize,
+        path: PathBuf,
+    },
 }
 
 /// A finished job, delivered through the wake socket.
@@ -58,6 +67,11 @@ pub enum Done {
     Warmup,
     Art {
         key: u64,
+        result: Result<DecodedImage, String>,
+    },
+    Icon {
+        gen: u32,
+        idx: usize,
         result: Result<DecodedImage, String>,
     },
 }
@@ -154,6 +168,13 @@ impl Workers {
                         Err(e) => log::debug!("media art {url}: {e}"),
                     }
                     Done::Art { key, result }
+                }
+                Job::Icon { gen, idx, path } => {
+                    let result = raven_decode::decode_icon(&path, ICON_MAX).map_err(|e| e.to_string());
+                    if let Err(e) = &result {
+                        log::debug!("icon {}: {e}", path.display());
+                    }
+                    Done::Icon { gen, idx, result }
                 }
             };
             let _ = done.send(msg);

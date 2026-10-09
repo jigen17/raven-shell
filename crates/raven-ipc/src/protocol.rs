@@ -22,6 +22,8 @@ pub enum Command {
     Picker(PickerAction),
     /// `media [open|close|toggle]` — the now-playing popup.
     Media(PickerAction),
+    /// `launcher [open|close|toggle]` — the app launcher overlay.
+    Launcher(PickerAction),
     /// `lock` — engage the session lock (ext-session-lock lock screen).
     Lock,
     /// `unlock` — release the session lock again.
@@ -96,6 +98,12 @@ pub fn parse(line: &str) -> Command {
             Some(_) => return Command::Unparsed(line.to_string()),
         }),
         Some("media") => Command::Media(match it.next() {
+            None | Some("toggle") => PickerAction::Toggle,
+            Some("open") => PickerAction::Open,
+            Some("close") => PickerAction::Close,
+            Some(_) => return Command::Unparsed(line.to_string()),
+        }),
+        Some("launcher") => Command::Launcher(match it.next() {
             None | Some("toggle") => PickerAction::Toggle,
             Some("open") => PickerAction::Open,
             Some("close") => PickerAction::Close,
@@ -180,6 +188,24 @@ mod tests {
         assert_eq!(
             parse("media bogus"),
             Command::Unparsed("media bogus".into())
+        );
+    }
+
+    #[test]
+    fn launcher_verbs() {
+        assert_eq!(parse("launcher"), Command::Launcher(PickerAction::Toggle));
+        assert_eq!(
+            parse("launcher toggle"),
+            Command::Launcher(PickerAction::Toggle)
+        );
+        assert_eq!(parse("launcher open"), Command::Launcher(PickerAction::Open));
+        assert_eq!(
+            parse("launcher close"),
+            Command::Launcher(PickerAction::Close)
+        );
+        assert_eq!(
+            parse("launcher bogus"),
+            Command::Unparsed("launcher bogus".into())
         );
     }
 
