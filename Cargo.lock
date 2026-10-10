@@ -2501,6 +2501,7 @@ dependencies = [
  "notify",
  "pam-client",
  "rand 0.8.8",
+ "raven-core",
  "raven-providers",
  "serde",
  "serde_json",

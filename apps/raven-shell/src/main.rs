@@ -7,6 +7,7 @@
 
 mod auth;
 mod jobs;
+mod launcher;
 mod lock;
 mod media;
 mod picker;
@@ -24,6 +25,7 @@ use calloop::EventLoop;
 use calloop::{Interest, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use jobs::{Done, Job, Workers};
+use launcher::Launcher;
 use media::{Action as MediaAction, MediaPanel};
 use picker::{Action, Picker};
 use raven_config::{Config, ConfigWatch};
@@ -253,6 +255,12 @@ struct Shell {
     wall_applied_seq: u64,
     /// Picker instance counter; thumbnail results from older instances drop.
     picker_gen: u32,
+    /// Launcher instance counter; icon results from older instances drop.
+    launcher_gen: u32,
+    /// The app-launcher overlay panel, created on `launcher open`.
+    launcher: Option<Launcher>,
+    /// `launcher open` received over IPC — created on the next tick.
+    want_launcher: bool,
     /// Logical size of the output our surfaces are on (learned from
     /// `surface_enter`) — the fallback when a configure says 0×0.
     output_size: (u32, u32),
@@ -501,6 +509,9 @@ fn run() {
         wall_seq: 0,
         wall_applied_seq: 0,
         picker_gen: 0,
+        launcher_gen: 0,
+        launcher: None,
+        want_launcher: false,
         output_size: (0, 0),
         last_tick: Instant::now(),
         wall_cfg_mtime: None,
@@ -539,6 +550,10 @@ fn route(shell: &mut Shell, line: &str) -> Route {
         }
         Command::Media(action) => {
             shell.media_action(action);
+            Route::Respond("ok\n".into())
+        }
+        Command::Launcher(action) => {
+            shell.launcher_action(action);
             Route::Respond("ok\n".into())
         }
         Command::Lock => {
@@ -635,6 +650,14 @@ impl Shell {
                 Done::Warmup => {
                     self.warmup_in_flight = self.warmup_in_flight.saturating_sub(1);
                 }
+                Done::Icon { gen, idx, result } => {
+                    if gen != self.launcher_gen {
+                        continue;
+                    }
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.on_icon(idx, result);
+                    }
+                }
                 Done::Art { key, result } => {
                     if Some(key) != self.media_art_loading {
                         continue; // a newer fetch or a track switch owns it
@@ -696,6 +719,29 @@ impl Shell {
                     }
                 } else {
                     self.want_picker = true;
+                }
+            }
+        }
+    }
+
+    fn launcher_action(&mut self, action: PickerAction) {
+        let visible = self.launcher.as_ref().is_some_and(|l| l.is_visible());
+        match action {
+            PickerAction::Open => self.want_launcher = true,
+            PickerAction::Close => {
+                if visible {
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.request_close();
+                    }
+                }
+            }
+            PickerAction::Toggle => {
+                if visible {
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.request_close();
+                    }
+                } else {
+                    self.want_launcher = true;
                 }
             }
         }
@@ -1485,6 +1531,73 @@ impl Shell {
         }
     }
 
+    fn open_launcher(&mut self) {
+        if self.launcher.is_none() {
+            let mut opts = LayerOpts::fullscreen(Layer::Overlay, "raven-launcher");
+            opts.keyboard = KeyboardInteractivity::Exclusive;
+            let id = self
+                .layers
+                .create(&self.layer_shell, &self.compositor, &self.qh, opts, None);
+            let layer = self
+                .layers
+                .surface(id)
+                .cloned()
+                .expect("launcher layer just created");
+            self.launcher_gen += 1;
+            let gen = self.launcher_gen;
+            match Launcher::create(&self.conn, layer, id) {
+                Ok(mut l) => {
+                    l.gen = gen;
+                    l.apply_theme(&self.theme);
+                    self.launcher = Some(l);
+                }
+                Err(e) => {
+                    log::error!("launcher init failed: {e}");
+                    eprintln!("raven: launcher init failed: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(l) = self.launcher.as_mut() {
+            l.open(&mut self.ui);
+        }
+        self.bootstrap_launcher();
+    }
+
+    /// Present one frame right after open/configure (same as picker).
+    fn bootstrap_launcher(&mut self) {
+        let Some(l) = self.launcher.as_mut() else {
+            return;
+        };
+        if !l.configured || !l.is_visible() {
+            return;
+        }
+        let mut list = DrawList::default();
+        l.paint(&mut list, &self.theme);
+        let mut result = l.draw(&list.cmds);
+        if matches!(
+            result,
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated)
+        ) {
+            let (w, h) = l.size;
+            let fallback = self.output_size;
+            log::warn!("launcher bootstrap surface lost/outdated at {w}x{h}");
+            l.configure(fallback, true);
+            if l.configured {
+                l.paint(&mut list, &self.theme);
+                result = l.draw(&list.cmds);
+            }
+        }
+        match result {
+            Ok(()) => l.needs_redraw = false,
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("gpu out of memory, exiting");
+                self.exit = true;
+            }
+            Err(e) => log::warn!("launcher bootstrap draw: {e}"),
+        }
+    }
+
     /// Reload the wallpaper config when the file changes on disk, so manual
     /// edits take effect immediately instead of being stomped by the next save.
     fn watch_wallpaper_config(&mut self) {
@@ -1524,6 +1637,10 @@ impl Shell {
         if self.want_picker {
             self.want_picker = false;
             self.open_picker();
+        }
+        if self.want_launcher {
+            self.want_launcher = false;
+            self.open_launcher();
         }
         self.tick_media_position();
         if self.want_media {
@@ -1570,11 +1687,25 @@ impl Shell {
             self.workers.submit(Job::Warmup { path });
         }
 
+        // Launcher icon jobs (budget 4, shared with picker thumbs).
+        if let Some(l) = self.launcher.as_mut() {
+            let lgen = self.launcher_gen;
+            while l.loading_count() < 4 {
+                match l.take_pending_icon() {
+                    Some((idx, path)) => {
+                        self.workers.submit(Job::Icon { gen: lgen, idx, path });
+                    }
+                    None => break,
+                }
+            }
+        }
+
         let picker_visible = self.picker.as_ref().is_some_and(|p| p.is_visible());
+        let launcher_visible = self.launcher.as_ref().is_some_and(|l| l.is_visible());
         let media_visible = self.media.as_ref().is_some_and(|m| m.is_visible());
         let auth_visible = self.auth.as_ref().is_some_and(|a| a.is_visible());
         let lock_active = self.lock.is_some();
-        if !picker_visible && !media_visible && !auth_visible && !lock_active {
+        if !picker_visible && !launcher_visible && !media_visible && !auth_visible && !lock_active {
             self.pending.clear();
             return;
         }
@@ -1603,6 +1734,7 @@ impl Shell {
         let mut lock_action = LockAction::None;
         let mut request_close = false;
         let mut apply: Option<PathBuf> = None;
+        let mut launcher_action = launcher::Action::None;
         if lock_active {
             if let Some(l) = self.lock.as_mut() {
                 lock_action = l.interact(&mut self.ui, &self.theme);
@@ -1618,11 +1750,35 @@ impl Shell {
                     a => Some(a),
                 };
             }
+        } else if launcher_visible {
+            if let Some(l) = self.launcher.as_mut() {
+                launcher_action = l.interact(&mut self.ui);
+            }
         } else if let Some(p) = self.picker.as_mut() {
             match p.interact(&mut self.ui) {
                 Action::None => {}
                 Action::Close => request_close = true,
                 Action::Apply(path) => apply = Some(path),
+            }
+        }
+        match launcher_action {
+            launcher::Action::None => {}
+            launcher::Action::Close => {
+                if let Some(l) = self.launcher.as_mut() {
+                    l.request_close();
+                }
+            }
+            launcher::Action::Launch(idx) => {
+                if let Some(l) = self.launcher.as_ref() {
+                    match l.launch(idx) {
+                        Ok(()) => {
+                            if let Some(l) = self.launcher.as_mut() {
+                                l.request_close();
+                            }
+                        }
+                        Err(e) => log::error!("launcher launch failed: {e}"),
+                    }
+                }
             }
         }
         match auth_action {
@@ -1660,6 +1816,19 @@ impl Shell {
                 let surface = p.layer.wl_surface().clone();
                 p.layer.wl_surface().frame(&self.qh, surface);
                 p.layer.commit();
+            }
+        }
+        if let Some(l) = self.launcher.as_mut() {
+            l.advance(dt);
+            if !l.configured && l.is_visible() && l.size.0 > 0 {
+                let (w, h) = l.size;
+                l.configure((w, h), true);
+            }
+            if (l.needs_redraw || l.is_animating()) && l.configured && !l.frame_pending {
+                l.frame_pending = true;
+                let surface = l.layer.wl_surface().clone();
+                l.layer.wl_surface().frame(&self.qh, surface);
+                l.layer.commit();
             }
         }
         if let Some(m) = self.media.as_mut() {

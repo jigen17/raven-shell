@@ -5,15 +5,14 @@
 //! deterministic letter tile instead.
 
 use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use raven_core::anim::Tween;
 use raven_core::color::Color;
 use raven_core::geometry::Rect;
 use raven_gfx::{upload_rgba, DrawList, GfxContext, TextureId, UiRenderer};
-use raven_services::desktopentry::{scan_applications, DesktopEntries, IconIndex};
+use raven_services::desktopentry::{scan_applications, DesktopEntries, IconIndex, LaunchError};
 use raven_ui::{text, FieldEvent, Key, TextInput, Theme, Ui};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -203,8 +202,7 @@ impl Launcher {
             let path = entry
                 .icon
                 .as_deref()
-                .and_then(|name| self.icons.get(name))
-                .map(Path::to_path_buf);
+                .and_then(|name| self.icons.get(name));
             let Some(path) = path else {
                 // the index lost the name since resolve: fall back to a tile
                 self.slots.insert(entry.id.clone(), IconSlot::Letter);
@@ -593,11 +591,14 @@ impl Launcher {
 
     /// Spawn the selected entry's command (detached; errors are the caller's
     /// to log).
-    pub fn launch(&self, idx: usize) -> io::Result<()> {
+    pub fn launch(&self, idx: usize) -> Result<(), LaunchError> {
         self.apps
             .all()
             .get(idx)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such entry"))?
+            .ok_or_else(|| LaunchError::ActionNotFound {
+                entry_id: format!("index {idx}"),
+                action_id: String::new(),
+            })?
             .execute()
     }
 

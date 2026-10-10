@@ -1,12 +1,11 @@
 use std::{
-    io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
-use super::{action::DesktopAction, spawn};
+use super::{action::DesktopAction, error::LaunchError, exec::spawn_process};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DesktopEntry {
     /// Desktop file ID: filename without ".desktop" (subdirs joined with '-').
     pub id: String,
@@ -59,21 +58,28 @@ impl DesktopEntry {
         self.try_exec.as_deref().is_none_or(try_exec_exists)
     }
 
-    pub fn execute(&self) -> io::Result<()> {
-        spawn(
+    pub fn execute(&self) -> Result<(), LaunchError> {
+        spawn_process(
             &self.command,
             self.working_directory.as_deref(),
             self.run_in_terminal,
         )
     }
 
-    pub fn execute_action(&self, action_id: &str) -> io::Result<()> {
+    pub fn execute_action(&self, action_id: &str) -> Result<(), LaunchError> {
         let action = self
             .actions
             .iter()
             .find(|a| a.id == action_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such desktop action"))?;
-        action.execute(self.working_directory.as_deref(), self.run_in_terminal)
+            .ok_or_else(|| LaunchError::ActionNotFound {
+                entry_id: self.id.clone(),
+                action_id: action_id.to_string(),
+            })?;
+        spawn_process(
+            &action.command,
+            self.working_directory.as_deref(),
+            self.run_in_terminal,
+        )
     }
 }
 
@@ -134,6 +140,7 @@ mod tests {
         assert!(e.is_visible(&[]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn try_exec_absolute_path_must_be_an_executable_file() {
         let mut e = entry();
@@ -141,11 +148,11 @@ mod tests {
         assert!(e.is_visible(&[]));
         e.try_exec = Some("/bin/raven-definitely-not-here".into());
         assert!(!e.is_visible(&[]));
-        // A directory, even an executable-looking one, is not a file.
         e.try_exec = Some(std::env::temp_dir().to_string_lossy().into_owned());
         assert!(!e.is_visible(&[]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn try_exec_bare_name_is_looked_up_on_path() {
         let mut e = entry();
@@ -155,6 +162,7 @@ mod tests {
         assert!(!e.is_visible(&[]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_file_fails_try_exec() {
         let p = std::env::temp_dir().join(format!("raven-de-test-{}", std::process::id()));
@@ -164,7 +172,6 @@ mod tests {
         let mut e = entry();
         e.try_exec = Some(p.to_string_lossy().into_owned());
         assert!(!e.is_visible(&[]));
-        // Same file with the exec bit set passes.
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_executable(&p));
         assert!(e.is_visible(&[]));
@@ -172,17 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn execute_action_with_unknown_id_is_not_found() {
+    fn execute_action_with_unknown_id_is_action_not_found() {
         let e = entry();
         let err = e.execute_action("new-window").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(matches!(err, LaunchError::ActionNotFound { .. }));
     }
 
     #[test]
-    fn execute_with_empty_command_is_invalid_input() {
+    fn execute_with_empty_command_is_empty_command() {
         let e = entry();
         let err = e.execute().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(err, LaunchError::EmptyCommand));
     }
 
     #[test]

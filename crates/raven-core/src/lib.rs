@@ -5,4 +5,7 @@
 
 pub mod anim;
 pub mod color;
+pub mod error;
 pub mod geometry;
+pub mod log;
+pub mod xdg;

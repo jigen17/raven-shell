@@ -3,9 +3,7 @@
 //! A flat index of every raster/SVG file under the standard icon roots,
 //! keyed by lowercased stem. Bigger beats smaller, scalable beats every
 //! fixed size, PNG beats SVG (cheaper to decode); ties go to the earlier
-//! root (user dirs come first). Themes' `index.theme` inheritance is not
-//! walked — that only reshuffles which theme provides a name, and every
-//! theme on the box is indexed anyway.
+//! root (user dirs come first).
 
 use std::{
     collections::HashMap,
@@ -13,33 +11,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use raven_core::xdg::XdgDirs;
+
 #[derive(Default)]
 pub struct IconIndex {
     map: HashMap<String, PathBuf>,
 }
 
 impl IconIndex {
-    /// `$HOME/.local/share/icons`, `$HOME/.icons`, `<data dirs>/icons`
-    /// and `<data dirs>/pixmaps`.
+    /// Build from the standard XDG icon roots.
     pub fn build() -> Self {
-        let mut roots = Vec::new();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if let Some(home) = &home {
-            roots.push(home.join(".local/share/icons"));
-            roots.push(home.join(".icons"));
-        }
-        let mut data: Vec<PathBuf> = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .map(|d| vec![d])
-            .unwrap_or_else(|| home.iter().map(|h| h.join(".local/share")).collect());
-        let dirs = std::env::var("XDG_DATA_DIRS")
-            .unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-        data.extend(dirs.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
-        for base in &data {
-            roots.push(base.join("icons"));
-            roots.push(base.join("pixmaps"));
-        }
-        Self::from_roots(&roots)
+        Self::from_roots(&XdgDirs::icon_roots())
     }
 
     /// Index explicit roots (unit tests pass their own).
@@ -51,8 +33,17 @@ impl IconIndex {
         idx
     }
 
-    pub fn get(&self, name: &str) -> Option<&Path> {
-        self.map.get(&name.to_lowercase()).map(PathBuf::as_path)
+    /// Resolve an icon name to a path. Absolute paths (`Icon=/foo/bar.png`)
+    /// are returned directly; everything else is looked up by lowercased
+    /// stem in the index. Returns an owned `PathBuf` because the absolute
+    /// path case borrows from `name`, not from `self`.
+    pub fn get(&self, name: &str) -> Option<PathBuf> {
+        // Absolute path in Icon= — use it directly.
+        if name.starts_with('/') {
+            let p = PathBuf::from(name);
+            return p.exists().then_some(p);
+        }
+        self.map.get(&name.to_lowercase()).cloned()
     }
 
     fn walk(&mut self, root: &Path, dir: &Path, depth: usize) {
@@ -98,12 +89,12 @@ impl IconIndex {
 }
 
 fn score_for(root: &Path, path: &Path) -> (i32, bool) {
-    let ext = path
+    let is_png = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .eq_ignore_ascii_case("png");
-    (size_score(root, path), ext)
+    (size_score(root, path), is_png)
 }
 
 /// Pixel size implied by the path (scalable = huge, flat pixmap roots are
@@ -112,7 +103,7 @@ fn size_score(root: &Path, path: &Path) -> i32 {
     let Ok(rel) = path.strip_prefix(root) else {
         return 0;
     };
-    let mut score = 128; // a bare pixmaps-style file
+    let mut score = 128;
     for part in rel.parent().into_iter().flat_map(Path::components) {
         let part = part.as_os_str().to_string_lossy().to_lowercase();
         if part == "scalable" {
@@ -149,17 +140,27 @@ mod tests {
         fs::write(r1.join("256x256/apps/pic.png"), []).unwrap();
         fs::write(r1.join("scalable/apps/vector.svg"), []).unwrap();
         fs::write(r2.join("16x16/apps/other.png"), []).unwrap();
-        // flat pixmap-style root
         fs::write(base.join("flat.png"), []).unwrap();
 
         let idx = IconIndex::from_roots(&[r1.clone(), r2.clone(), base.clone()]);
         assert!(idx.get("pic").unwrap().ends_with("256x256/apps/pic.png"));
-        // scalable outranks any fixed size, both roots considered
         assert!(idx.get("vector").unwrap().ends_with("scalable/apps/vector.svg"));
         assert!(idx.get("other").unwrap().ends_with("16x16/apps/other.png"));
         assert!(idx.get("flat").unwrap().ends_with("flat.png"));
         assert!(idx.get("missing").is_none());
-        assert_eq!(idx.get("PIC").and_then(|p| p.file_name()), Some("pic.png".as_ref()));
+        assert_eq!(
+            idx.get("PIC").and_then(|p| p.file_name().map(|f| f.to_os_string())),
+            Some("pic.png".into())
+        );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn absolute_path_icon_is_returned_directly() {
+        let idx = IconIndex::default();
+        // A real file that exists
+        assert!(idx.get("/bin/sh").is_some());
+        // A path that doesn't exist returns None
+        assert!(idx.get("/nonexistent/icon.png").is_none());
     }
 }
