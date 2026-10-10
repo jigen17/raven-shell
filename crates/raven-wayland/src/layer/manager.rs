@@ -85,6 +85,19 @@ impl LayerManager {
         id
     }
 
+    /// Re-map a layer that was unmapped (null buffer attached): re-apply
+    /// the stored opts and commit without a buffer. The compositor will
+    /// send a fresh configure, after which the client may attach a buffer
+    /// again. Without this the surface stays unmapped forever.
+    pub fn remap(&mut self, id: LayerId) {
+        if let Some(l) = self.get_mut(id) {
+            l.opts.apply(&l.surface);
+            l.surface.commit();
+            l.configured = false;
+            l.size = (0, 0);
+        }
+    }
+
     /// Re-apply new options to a live layer (config hot-reload).
     /// The namespace is fixed at creation and is not changed.
     pub fn reapply(&mut self, id: LayerId, opts: LayerOpts) {

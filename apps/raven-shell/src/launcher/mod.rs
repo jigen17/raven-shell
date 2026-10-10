@@ -27,10 +27,7 @@ const GAP: f32 = 6.0;
 const ICON: f32 = 64.0;
 const PAD: f32 = 24.0;
 const FIELD_H: f32 = 46.0;
-const WHEEL_STEP: f32 = 10.0;
 const LERP_SPEED: f32 = 14.0;
-/// Icon decodes in flight at once — same budget as the picker's thumbs.
-const MAX_ICON_JOBS: usize = 4;
 /// Fuzzy hits shown while searching; the grid scrolls past that.
 const SEARCH_LIMIT: usize = 64;
 
@@ -47,7 +44,6 @@ enum IconSlot {
     Loading,
     Ready { tex: TextureId, aspect: f32 },
     Letter,
-    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,8 +100,9 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// Build the surface wrapper, GPU pipeline and the icon index (the
-    /// .desktop scan happens on every `open` so fresh installs show up).
+    /// Build the surface wrapper and GPU pipeline. Heavy work (icon index,
+    /// .desktop scan) is deferred to `open()` so creation stays fast and
+    /// never blocks the event loop long enough to trip the watchdog.
     pub fn create(
         conn: &Connection,
         layer: LayerSurface,
@@ -135,10 +132,6 @@ impl Launcher {
         }
         let ui_renderer = UiRenderer::new(ctx.clone(), format);
 
-        let t = std::time::Instant::now();
-        let icons = IconIndex::build();
-        log::info!("launcher icon index built in {:?}", t.elapsed());
-
         Ok(Self {
             layer,
             layer_id,
@@ -153,7 +146,7 @@ impl Launcher {
             opacity: 0.0,
             gen: 0,
             apps: DesktopEntries::new(Vec::new(), &[]),
-            icons,
+            icons: IconIndex::default(),
             desktops: current_desktops(),
             slots: HashMap::new(),
             vis: Vec::new(),
@@ -251,9 +244,15 @@ impl Launcher {
     }
 
     /// Rescan the .desktop files (so installs since the last open appear),
-    /// reset the search, and begin the open animation.
+    /// reset the search, and begin the open animation. The icon index is
+    /// built on first open only — it's expensive and doesn't change.
     pub fn open(&mut self, ui: &mut Ui) {
         log::info!("launcher open");
+        if self.icons.is_empty() {
+            let t = std::time::Instant::now();
+            self.icons = IconIndex::build();
+            log::info!("launcher icon index built in {:?}", t.elapsed());
+        }
         let entries = scan_applications();
         self.apps = DesktopEntries::new(entries, &self.desktops);
         self.field.clear();
@@ -797,7 +796,7 @@ impl Launcher {
         }
 
         // Icon tile.
-        self.paint_icon_tile(list, theme, cell, entry, selected, op);
+        self.paint_icon_tile(list, theme, cell, entry, op);
 
         // Label.
         self.paint_label(list, theme, cell, entry, selected, op);
@@ -810,7 +809,6 @@ impl Launcher {
         theme: &Theme,
         cell: &Rect,
         entry: &DesktopEntry,
-        selected: bool,
         op: f32,
     ) {
         let tile = Rect::new(

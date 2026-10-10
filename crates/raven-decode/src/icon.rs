@@ -55,6 +55,10 @@ impl IconIndex {
         self.map.get(&name.to_lowercase()).cloned()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     fn walk(&mut self, root: &Path, dir: &Path, depth: usize) {
         if depth > 8 {
             return;

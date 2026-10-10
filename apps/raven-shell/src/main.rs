@@ -791,6 +791,7 @@ impl Shell {
     }
 
     fn open_media(&mut self) {
+        let reopening = self.media.is_some();
         if self.media.is_none() {
             let mut opts = LayerOpts::popup(Layer::Overlay, "raven-media", media::CARD);
             opts.keyboard = KeyboardInteractivity::Exclusive;
@@ -824,6 +825,14 @@ impl Shell {
         // one overlay owns the keyboard at a time
         if let Some(p) = self.picker.as_mut() {
             p.request_close();
+        }
+        // Unmap reset the layer surface to post-get_layer_surface state;
+        // on reopen, re-apply the opts and commit (no buffer) to get a
+        // fresh configure before the first draw.
+        if reopening {
+            if let Some(m) = self.media.as_ref() {
+                self.layers.remap(m.layer_id);
+            }
         }
         if let Some(m) = self.media.as_mut() {
             m.open();
@@ -1160,6 +1169,7 @@ impl Shell {
     /// Show the password dialog for a held request. One overlay owns the
     /// keyboard, so the other panels close.
     fn open_auth(&mut self, req: AuthRequest) {
+        let reopening = self.auth.is_some();
         if self.auth.is_none() {
             let mut opts = LayerOpts::popup(Layer::Overlay, "raven-auth", auth::card_size(&self.theme));
             opts.keyboard = KeyboardInteractivity::Exclusive;
@@ -1190,6 +1200,14 @@ impl Shell {
                 if let Some(polkit) = &self.polkit {
                     polkit.cancel(&a.req.cookie);
                 }
+            }
+        }
+        // Unmap reset the layer surface to post-get_layer_surface state;
+        // on reopen, re-apply the opts and commit (no buffer) to get a
+        // fresh configure before the first draw.
+        if reopening {
+            if let Some(a) = self.auth.as_ref() {
+                self.layers.remap(a.layer_id);
             }
         }
         if let Some(a) = self.auth.as_mut() {
@@ -1453,6 +1471,7 @@ impl Shell {
     }
 
     fn open_picker(&mut self) {
+        let reopening = self.picker.is_some();
         if self.picker.is_none() {
             let mut opts = LayerOpts::fullscreen(Layer::Overlay, "raven-picker");
             opts.keyboard = KeyboardInteractivity::Exclusive;
@@ -1477,6 +1496,14 @@ impl Shell {
                     eprintln!("raven: picker init failed: {e}");
                     return;
                 }
+            }
+        }
+        // Unmap reset the layer surface to post-get_layer_surface state;
+        // on reopen, re-apply the opts and commit (no buffer) to get a
+        // fresh configure before the first draw.
+        if reopening {
+            if let Some(p) = self.picker.as_ref() {
+                self.layers.remap(p.layer_id);
             }
         }
         if let Some(p) = self.picker.as_mut() {
@@ -1529,6 +1556,7 @@ impl Shell {
     }
 
     fn open_launcher(&mut self) {
+        let reopening = self.launcher.is_some();
         if self.launcher.is_none() {
             let mut opts = LayerOpts::fullscreen(Layer::Overlay, "raven-launcher");
             opts.keyboard = KeyboardInteractivity::Exclusive;
@@ -1553,6 +1581,14 @@ impl Shell {
                     eprintln!("raven: launcher init failed: {e}");
                     return;
                 }
+            }
+        }
+        // Unmap reset the layer surface to post-get_layer_surface state;
+        // on reopen, re-apply the opts and commit (no buffer) to get a
+        // fresh configure before the first draw.
+        if reopening {
+            if let Some(l) = self.launcher.as_ref() {
+                self.layers.remap(l.layer_id);
             }
         }
         if let Some(l) = self.launcher.as_mut() {
