@@ -1,0 +1,29 @@
+[palette]
+primary = "#2f7bf6"
+on_primary = "#ffffff"
+secondary = "#5f6368"
+on_secondary = "#ffffff"
+tertiary = "#7d5260"
+on_tertiary = "#ffffff"
+error = "#d93025"
+on_error = "#ffffff"
+surface = "#f4f6fa"
+on_surface = "#16181d"
+surface_variant = "#ffffff"
+on_surface_variant = "#6a7280"
+outline = "#00000022"
+shadow = "#0000002e"
+hover = "#e9eef6"
+on_hover = "#16181d"
+
+[style]
+radius = 32.0
+radius_small = 20.0
+gap = 12.0
+padding = 18.0
+shadow_blur = 36.0
+shadow_lift = 14.0
+font_size = 16.0
+font_size_small = 13.0
+font = ""
+font_display = ""

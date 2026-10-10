@@ -1,0 +1,33 @@
+# Material Expressive palette
+# Source: Polkit Agent — 4 Styles (Material Expressive board)
+
+[palette]
+primary        = "#6750a4"
+on_primary     = "#ffffff"
+secondary      = "#625b71"
+on_secondary   = "#ffffff"
+tertiary       = "#7d5260"
+on_tertiary    = "#ffffff"
+error          = "#b3261e"
+on_error       = "#ffffff"
+surface        = "#fef7ff"
+on_surface     = "#1d1b20"
+surface_variant = "#e7e0ec"
+on_surface_variant = "#49454f"
+outline        = "#79747e"
+shadow         = "#381e724d"   # rgb(56,30,114) a=0.30
+hover          = "#ece6f0"
+on_hover       = "#1d1b20"
+
+# Form tokens (geometry, not color)
+[style]
+radius         = 20.0
+radius_small   = 14.0
+gap            = 12.0
+padding        = 16.0
+shadow_blur    = 32.0
+shadow_lift    = 8.0
+font_size      = 15.0
+font_size_small = 12.0
+font           = "figtree"
+font_display   = ""

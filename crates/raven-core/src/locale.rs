@@ -1,5 +1,7 @@
-//! Locale resolution and desktop-entry string unescaping — parsing
-//! internals that nothing outside the parser needs.
+//! Locale resolution and desktop-entry string unescaping.
+//!
+//! Pure parsing helpers shared by any crate that reads `.desktop` files
+//! or localized key-value maps.
 
 use std::collections::HashMap;
 

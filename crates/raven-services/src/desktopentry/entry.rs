@@ -3,7 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{action::DesktopAction, error::LaunchError, exec::spawn_process};
+use raven_core::error::LaunchError;
+
+use super::{Launch, action::DesktopAction};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DesktopEntry {
@@ -58,14 +60,6 @@ impl DesktopEntry {
         self.try_exec.as_deref().is_none_or(try_exec_exists)
     }
 
-    pub fn execute(&self) -> Result<(), LaunchError> {
-        spawn_process(
-            &self.command,
-            self.working_directory.as_deref(),
-            self.run_in_terminal,
-        )
-    }
-
     pub fn execute_action(&self, action_id: &str) -> Result<(), LaunchError> {
         let action = self
             .actions
@@ -75,11 +69,21 @@ impl DesktopEntry {
                 entry_id: self.id.clone(),
                 action_id: action_id.to_string(),
             })?;
-        spawn_process(
+        Launch::new(
             &action.command,
             self.working_directory.as_deref(),
             self.run_in_terminal,
         )
+        .run()
+    }
+
+    pub fn execute(&self) -> Result<(), LaunchError> {
+        Launch::new(
+            &self.command,
+            self.working_directory.as_deref(),
+            self.run_in_terminal,
+        )
+        .run()
     }
 }
 

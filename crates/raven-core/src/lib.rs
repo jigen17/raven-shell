@@ -7,5 +7,7 @@ pub mod anim;
 pub mod color;
 pub mod error;
 pub mod geometry;
+pub mod locale;
 pub mod log;
+pub mod palette;
 pub mod xdg;

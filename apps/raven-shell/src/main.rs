@@ -28,7 +28,7 @@ use jobs::{Done, Job, Workers};
 use launcher::Launcher;
 use media::{Action as MediaAction, MediaPanel};
 use picker::{Action, Picker};
-use raven_config::{Config, ConfigWatch};
+use raven_config::{load_palette_for_style, Config, ConfigWatch};
 use raven_core::geometry::Point;
 use raven_gfx::DrawList;
 use raven_ipc::{attach, bind, socket_path, Command, PickerAction, Route};
@@ -103,21 +103,18 @@ enum AppEvent {
 
 /// The configured `style` preset with the user's `[theme]` overrides
 /// applied on top; an unknown style warns and falls back to the default.
+///
+/// Loads `assets/palettes/{style}.toml` (or `~/.config/raven/palettes/`)
+/// for colors + geometry tokens; the built-in preset is the fallback.
 fn theme_from(config: &Config) -> Theme {
-    let mut t = match config.style.as_deref() {
-        Some(name) => match Style::parse(name) {
-            Some(Style::Material) => Theme::material(),
-            Some(Style::Nothing) => Theme::nothing(),
-            Some(Style::OneUi) => Theme::oneui(),
-            Some(Style::MacOs) => Theme::macos(),
-            Some(Style::Rams) => Theme::rams(),
-            None => {
-                log::warn!("unknown style {name:?} (material|nothing|oneui|macos|rams)");
-                Theme::material()
-            }
-        },
-        None => Theme::material(),
-    };
+    let style = config.style.as_deref().and_then(Style::parse).unwrap_or_else(|| {
+        if let Some(name) = &config.style {
+            log::warn!("unknown style {name:?} (material|nothing|oneui|macos|rams)");
+        }
+        Style::Material
+    });
+    let pf = load_palette_for_style(style.palette_name());
+    let mut t = Theme::from_palette(style, &pf);
     let patch = &config.theme;
     if let Some(v) = patch.background {
         t.background = v;

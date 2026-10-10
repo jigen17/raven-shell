@@ -11,7 +11,9 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::{Instant, UNIX_EPOCH};
 
+pub mod icon;
 pub mod ops;
+pub use icon::IconIndex;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {

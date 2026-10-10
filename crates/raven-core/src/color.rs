@@ -23,6 +23,15 @@ impl Color {
         Self::new(r, g, b, 1.0)
     }
 
+    /// `0xRRGGBB` shorthand for inline color constants.
+    pub const fn from_hex(hex: u32) -> Self {
+        Self::rgb(
+            ((hex >> 16) & 0xff) as f32 / 255.0,
+            ((hex >> 8) & 0xff) as f32 / 255.0,
+            (hex & 0xff) as f32 / 255.0,
+        )
+    }
+
     pub fn from_rgba8(rgba: [u8; 4]) -> Self {
         Self::new(
             rgba[0] as f32 / 255.0,

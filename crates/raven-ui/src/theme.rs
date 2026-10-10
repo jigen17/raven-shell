@@ -2,11 +2,19 @@
 //! default plus named presets selected with `style = "..."` in
 //! config.toml. Any `[theme]` overrides still apply on top of whichever
 //! preset is chosen.
+//!
+//! Architecture (after noctalia):
+//! - `Style` enum = which FORM the UI takes (layout, caps, structure)
+//! - `Palette` (raven-core) = semantic color roles, loaded from TOML
+//! - `Theme` = resolved colors + geometry for one frame's paint
 
 use std::borrow::Cow;
 
 use raven_core::color::Color;
+use raven_core::palette::{ColorRole, Palette};
 use raven_gfx::Shadow;
+
+use raven_config::PaletteFile;
 
 /// Named look presets for the shell. Material is the default preset —
 /// the `style` key exists to opt into one of the others.
@@ -42,6 +50,17 @@ impl Style {
             _ => None,
         }
     }
+
+    /// The canonical name used to find palette TOML files.
+    pub const fn palette_name(self) -> &'static str {
+        match self {
+            Style::Material => "material",
+            Style::Nothing => "nothing",
+            Style::OneUi => "oneui",
+            Style::MacOs => "macos",
+            Style::Rams => "rams",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +69,10 @@ pub struct Theme {
     /// layout (the media card) match on this instead of inventing color
     /// heuristics.
     pub style: Style,
+    /// The full semantic palette (roles → colors). Widgets that want
+    /// role-based access use this; the flat fields below are the
+    /// resolved common roles for quick access.
+    pub palette: Palette,
     pub background: Color,
     pub surface: Color,
     pub surface_hover: Color,
@@ -76,11 +99,67 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Build a Theme from a style enum + a loaded palette file.
+    /// The palette file's colors and form tokens override the built-in
+    /// preset defaults; the style enum controls form/structure behavior.
+    pub fn from_palette(style: Style, pf: &PaletteFile) -> Self {
+        // Start from the built-in preset, then overlay palette + form.
+        let mut t = match style {
+            Style::Material => Self::material(),
+            Style::Nothing => Self::nothing(),
+            Style::OneUi => Self::oneui(),
+            Style::MacOs => Self::macos(),
+            Style::Rams => Self::rams(),
+        };
+        t.style = style;
+        t.palette = pf.palette.clone();
+
+        // Map palette roles onto the flat fields.
+        t.background = pf.palette.role(ColorRole::Surface);
+        t.surface = pf.palette.role(ColorRole::SurfaceVariant);
+        t.surface_hover = pf.palette.role(ColorRole::Hover);
+        t.surface_active = pf.palette.role(ColorRole::SurfaceVariant);
+        t.accent = pf.palette.role(ColorRole::Primary);
+        t.text = pf.palette.role(ColorRole::OnSurface);
+        t.text_dim = pf.palette.role(ColorRole::OnSurfaceVariant);
+        t.border = pf.palette.role(ColorRole::Outline);
+        t.shadow_color = pf.palette.role(ColorRole::Shadow);
+
+        // Overlay form tokens from the [style] section.
+        let f = &pf.form;
+        if let Some(v) = f.radius { t.radius = v; }
+        if let Some(v) = f.radius_small { t.radius_small = v; }
+        if let Some(v) = f.gap { t.gap = v; }
+        if let Some(v) = f.padding { t.padding = v; }
+        if let Some(v) = f.shadow_blur { t.shadow_blur = v; }
+        if let Some(v) = f.shadow_lift { t.shadow_lift = v; }
+        if let Some(v) = f.font_size { t.font_size = v; }
+        if let Some(v) = f.font_size_small { t.font_size_small = v; }
+        // Fonts need 'static lifetime; leak the string (lives for the process).
+        if let Some(ref s) = f.font {
+            if !s.is_empty() {
+                t.font = Box::leak(s.clone().into_boxed_str());
+            }
+        }
+        if let Some(ref s) = f.font_display {
+            if !s.is_empty() {
+                t.font_display = Box::leak(s.clone().into_boxed_str());
+            }
+        }
+        t
+    }
+
+    /// Resolve a palette role against this theme's palette.
+    pub fn role(&self, role: ColorRole) -> Color {
+        self.palette.role(role)
+    }
+
     /// Material You light — M3 baseline purple scheme: pastel tonal
     /// surfaces, #6750a4 primary, extra-soft 20px corners.
     pub fn material() -> Self {
         Self {
             style: Style::Material,
+            palette: default_material_palette(),
             background: Color::parse("#fef7ff").unwrap(),
             surface: Color::parse("#f3edf7").unwrap(),
             surface_hover: Color::parse("#ece6f0").unwrap(),
@@ -109,6 +188,7 @@ impl Theme {
     pub fn nothing() -> Self {
         Self {
             style: Style::Nothing,
+            palette: default_material_palette(),
             background: Color::parse("#000000").unwrap(),
             surface: Color::parse("#0f0f0f").unwrap(),
             surface_hover: Color::parse("#191919").unwrap(),
@@ -136,6 +216,7 @@ impl Theme {
     pub fn oneui() -> Self {
         Self {
             style: Style::OneUi,
+            palette: default_material_palette(),
             background: Color::parse("#f4f6fa").unwrap(),
             surface: Color::parse("#ffffff").unwrap(),
             surface_hover: Color::parse("#e9eef6").unwrap(),
@@ -163,6 +244,7 @@ impl Theme {
     pub fn macos() -> Self {
         Self {
             style: Style::MacOs,
+            palette: default_material_palette(),
             background: Color::parse("#f5f5f79e").unwrap(),
             surface: Color::parse("#ffffffb3").unwrap(),
             surface_hover: Color::parse("#ffffffd9").unwrap(),
@@ -190,6 +272,7 @@ impl Theme {
     pub fn rams() -> Self {
         Self {
             style: Style::Rams,
+            palette: default_material_palette(),
             background: Color::parse("#eceae3").unwrap(),
             surface: Color::parse("#f7f5f0").unwrap(),
             surface_hover: Color::parse("#f0eee6").unwrap(),
@@ -263,6 +346,28 @@ impl Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self::material()
+    }
+}
+
+/// A Material-ish default palette used when no TOML file is found.
+fn default_material_palette() -> Palette {
+    Palette {
+        primary: Color::parse("#6750a4").unwrap(),
+        on_primary: Color::WHITE,
+        secondary: Color::parse("#625b71").unwrap(),
+        on_secondary: Color::WHITE,
+        tertiary: Color::parse("#7d5260").unwrap(),
+        on_tertiary: Color::WHITE,
+        error: Color::parse("#b3261e").unwrap(),
+        on_error: Color::WHITE,
+        surface: Color::parse("#fef7ff").unwrap(),
+        on_surface: Color::parse("#1d1b20").unwrap(),
+        surface_variant: Color::parse("#f3edf7").unwrap(),
+        on_surface_variant: Color::parse("#49454f").unwrap(),
+        outline: Color::parse("#79747e").unwrap(),
+        shadow: Color::new(0.0, 0.0, 0.0, 0.3),
+        hover: Color::parse("#ece6f0").unwrap(),
+        on_hover: Color::parse("#1d1b20").unwrap(),
     }
 }
 
@@ -375,5 +480,42 @@ mod tests {
         assert!(u16::from(r) + u16::from(g) + u16::from(b) > 300, "light bg");
         assert!(t.radius >= 28.0, "One UI loves big corners");
         assert!(t.font_size > Theme::material().font_size, "bigger type");
+    }
+
+    #[test]
+    fn from_palette_overrides_flat_fields() {
+        use raven_core::palette::ColorRole;
+        let pf = raven_config::parse_palette(
+            r##"
+            [palette]
+            primary = "#ff0000"
+            surface = "#00ff00"
+            on_surface = "#0000ff"
+            outline = "#ffff00"
+
+            [style]
+            radius = 99.0
+            font_size = 20.0
+            "##,
+            "test",
+        )
+        .unwrap();
+        let t = Theme::from_palette(Style::Material, &pf);
+        assert_eq!(t.accent, Color::from_hex(0xff0000));
+        assert_eq!(t.background, Color::from_hex(0x00ff00));
+        assert_eq!(t.text, Color::from_hex(0x0000ff));
+        assert_eq!(t.border, Color::from_hex(0xffff00));
+        assert_eq!(t.radius, 99.0);
+        assert_eq!(t.font_size, 20.0);
+        assert_eq!(t.role(ColorRole::Primary), Color::from_hex(0xff0000));
+    }
+
+    #[test]
+    fn palette_style_name_matches_file() {
+        assert_eq!(Style::Material.palette_name(), "material");
+        assert_eq!(Style::Nothing.palette_name(), "nothing");
+        assert_eq!(Style::OneUi.palette_name(), "oneui");
+        assert_eq!(Style::MacOs.palette_name(), "macos");
+        assert_eq!(Style::Rams.palette_name(), "rams");
     }
 }

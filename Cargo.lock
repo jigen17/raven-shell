@@ -2440,6 +2440,7 @@ version = "0.1.0"
 dependencies = [
  "calloop",
  "dirs",
+ "libc",
  "serde",
  "thiserror 1.0.69",
  "tracing",
@@ -2538,6 +2539,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "log",
+ "raven-config",
  "raven-core",
  "raven-gfx",
 ]

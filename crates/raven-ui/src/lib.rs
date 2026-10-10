@@ -10,7 +10,7 @@ pub mod widgets;
 pub use layout::{Align, Column, Justify, Rectangle, Row, Size, Spacer, Text, Widget};
 pub use text::Weight;
 pub use theme::{Style, Theme};
-pub use widgets::button::{icon_button_bg, Button};
+pub use widgets::button::{icon_button_bg, Button, ButtonKind};
 pub use widgets::list::List;
 pub use widgets::progress::ProgressBar;
 pub use widgets::slider::Slider;

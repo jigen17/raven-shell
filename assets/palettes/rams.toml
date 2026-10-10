@@ -1,0 +1,33 @@
+# Dieter Rams palette
+# Source: Polkit Agent — 4 Styles (Dieter Rams board)
+# Warm paper, Braun orange signal, hairline borders.
+
+[palette]
+primary        = "#e8590c"     # Braun orange
+on_primary     = "#ffffff"
+secondary      = "#55534e"
+on_secondary   = "#ffffff"
+tertiary       = "#1f1f1d"
+on_tertiary    = "#eceae3"
+error          = "#c92a2a"
+on_error       = "#ffffff"
+surface        = "#f7f5f0"     # paper
+on_surface     = "#1f1f1d"
+surface_variant = "#eceae3"
+on_surface_variant = "#55534e"
+outline        = "#bdbab0"     # hairline grey
+shadow         = "#0000002e"   # black a=0.18
+hover          = "#f0eee6"
+on_hover       = "#1f1f1d"
+
+[style]
+radius         = 4.0
+radius_small   = 2.0
+gap            = 20.0
+padding        = 24.0
+shadow_blur    = 24.0
+shadow_lift    = 10.0
+font_size      = 15.0
+font_size_small = 12.0
+font           = "hanken"
+font_display   = ""

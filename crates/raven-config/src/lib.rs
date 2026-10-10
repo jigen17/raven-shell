@@ -4,8 +4,10 @@
 //! a missing file loads [`Config::default`], a hand edit reloads through
 //! [`watch`] → the app's calloop channel, never a poll.
 
+mod palette;
 mod theme;
 
+pub use palette::{find_palette, load_palette, load_palette_for_style, parse_palette, PaletteError, PaletteFile, StyleForm};
 pub use theme::ThemePatch;
 
 use std::path::{Path, PathBuf};

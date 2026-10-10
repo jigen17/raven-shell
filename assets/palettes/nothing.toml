@@ -1,0 +1,33 @@
+# Nothing OS palette
+# Source: Polkit Agent — 4 Styles (Nothing OS board)
+# Red accent is a SIGNAL color, never chrome — use on_surface for focus.
+
+[palette]
+primary        = "#ffffff"
+on_primary     = "#000000"
+secondary      = "#d71921"
+on_secondary   = "#ffffff"
+tertiary       = "#8c8c8c"
+on_tertiary    = "#000000"
+error          = "#d71921"
+on_error       = "#ffffff"
+surface        = "#0f0f0f"
+on_surface     = "#ffffff"
+surface_variant = "#0f0f0f"
+on_surface_variant = "#8c8c8c"
+outline        = "#ffffff3d"   # a=0.24
+shadow         = "#00000099"   # black a=0.6
+hover          = "#191919"
+on_hover       = "#ffffff"
+
+[style]
+radius         = 4.0
+radius_small   = 2.0
+gap            = 10.0
+padding        = 16.0
+shadow_blur    = 0.0
+shadow_lift    = 0.0
+font_size      = 15.0
+font_size_small = 12.0
+font           = "spacemono"
+font_display   = "doto"

@@ -5,10 +5,11 @@ edition = "2021"
 
 [dependencies]
 calloop = { workspace = true }
-thiserror = { workspace = true }
+thiserror.workspace = true
 tracing = { workspace = true }
 dirs = { workspace = true }
 serde = { workspace = true, optional = true }
+libc = "0.2.190"
 
 [features]
 serde = ["dep:serde"]
