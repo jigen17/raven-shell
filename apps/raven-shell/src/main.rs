@@ -2058,6 +2058,39 @@ a.configure((w, h), true);
                     }
                 }
             }
+        } else if self
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.layer.wl_surface() == surface)
+        {
+            if let Some(l) = self.launcher.as_mut() {
+                l.on_frame();
+                if l.is_visible() && l.needs_redraw && l.configured {
+                    let mut list = DrawList::default();
+                    l.paint(&mut list, &self.theme);
+                    let t = Instant::now();
+                    watchdog::draw(5);
+                    match l.draw(&list.cmds) {
+                        Ok(()) => l.needs_redraw = false,
+                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                            let (w, h) = l.size;
+                            let fallback = self.output_size;
+                            log::warn!("launcher surface lost/outdated at {w}x{h}");
+                            l.configure(fallback, true);
+                        }
+                        Err(wgpu::SurfaceError::OutOfMemory) => {
+                            log::error!("gpu out of memory, exiting");
+                            self.exit = true;
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {}
+                    }
+                    watchdog::draw(0);
+                    let took = t.elapsed();
+                    if took > Duration::from_millis(300) {
+                        log::warn!("launcher draw took {took:?}");
+                    }
+                }
+            }
         }
     }
 
@@ -2081,7 +2114,11 @@ a.configure((w, h), true);
             || self
                 .auth
                 .as_ref()
-                .is_some_and(|a| a.layer.wl_surface() == surface);
+                .is_some_and(|a| a.layer.wl_surface() == surface)
+            || self
+                .launcher
+                .as_ref()
+                .is_some_and(|l| l.layer.wl_surface() == surface);
         if mine {
             self.note_output(output);
         }
@@ -2127,6 +2164,11 @@ impl LayerShellHandler for Shell {
                 if let Some(polkit) = &self.polkit {
                     polkit.cancel(&a.req.cookie);
                 }
+            }
+        } else if self.launcher.as_ref().is_some_and(|l| l.layer_id == id) {
+            log::info!("launcher surface closed by compositor");
+            if let Some(l) = self.launcher.take() {
+                self.layers.remove(l.layer_id);
             }
         } else {
             self.layers.remove(id);
@@ -2179,6 +2221,11 @@ impl LayerShellHandler for Shell {
                 a.configure(size, false);
             }
             self.bootstrap_auth();
+        } else if self.launcher.as_ref().is_some_and(|l| l.layer_id == id) {
+            if let Some(l) = self.launcher.as_mut() {
+                l.configure(size, true);
+            }
+            self.bootstrap_launcher();
         }
     }
 }
@@ -2368,15 +2415,27 @@ impl PointerHandler for Shell {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some(p) = self.picker.as_ref() else {
+        // Route pointer events to whichever overlay surface they landed on.
+        let picker_surface = self
+            .picker
+            .as_ref()
+            .filter(|p| p.is_visible())
+            .map(|p| p.layer.wl_surface().clone());
+        let launcher_surface = self
+            .launcher
+            .as_ref()
+            .filter(|l| l.is_visible())
+            .map(|l| l.layer.wl_surface().clone());
+
+        let target = picker_surface
+            .as_ref()
+            .or(launcher_surface.as_ref());
+        let Some(target) = target else {
             return;
         };
-        if !p.is_visible() {
-            return;
-        }
         let mine: Vec<PointerEvent> = events
             .iter()
-            .filter(|e| &e.surface == p.layer.wl_surface())
+            .filter(|e| &e.surface == target)
             .cloned()
             .collect();
         if mine.is_empty() {
