@@ -7,7 +7,11 @@
 //! Contract: never import gfx or wayland; publish state, let the UI
 //! subscribe.
 
+pub mod clock;
 pub mod compositor;
+pub mod sysinfo;
 pub mod wallpaper;
 
+pub use clock::{Clock, ClockState};
+pub use sysinfo::{SysInfo, SysInfoService};
 pub use wallpaper::{ResolvedAnimation, WallpaperConfig, WallpaperService};

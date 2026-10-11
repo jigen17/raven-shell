@@ -2,6 +2,8 @@
 //! the shell each frame; widgets read it and report clicks/changes.
 
 pub mod button;
+pub mod icon;
+pub mod image;
 pub mod list;
 pub mod progress;
 pub mod slider;

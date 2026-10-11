@@ -18,7 +18,10 @@ use raven_core::geometry::Rect;
 use raven_gfx::{DrawList, GfxContext, UiRenderer};
 use raven_services::dbus::polkit::{AuthIdentity, AuthRequest, PASSWORD_REJECTED};
 use raven_ui::layout::{Align, Column, Justify, Rectangle, Row, Size, Spacer, Text, Widget};
-use raven_ui::{text, FieldEvent, Key, Style, TextInput, Theme, Ui, Weight};
+use raven_ui::{
+    text, FieldEvent, Fit, IconSource, Image, ImageStore, Key, PendingImage, Style, TextInput,
+    Theme, Ui, Weight,
+};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
@@ -115,6 +118,12 @@ pub struct AuthPanel {
     /// Last size we asked the compositor for — `layer.set_size` fires
     /// only when the content's shape changes (status slot appearing).
     wanted: (u32, u32),
+    /// The dialog's icon from the theme, decoded off-thread. Resolved
+    /// before the tree is built (the layout `Widget` trait has no store),
+    /// so `Icon` just draws what's here — procedural art stays as the
+    /// backdrop and the themed image lands on top when it arrives.
+    images: ImageStore,
+    icon: Option<(raven_gfx::TextureId, f32)>,
 }
 
 impl AuthPanel {
@@ -177,7 +186,41 @@ impl AuthPanel {
             selected: 0,
             supplement: None,
             wanted,
+            images: ImageStore::icons(),
+            icon: None,
         })
+    }
+
+    /// The icon-theme name polkitd asked us to show, if any.
+    fn icon_source(&self) -> Option<IconSource> {
+        let name = self.req.icon_name.trim();
+        (!name.is_empty()).then(|| IconSource::Name(name.to_string()))
+    }
+
+    /// How many icon decodes are in flight on workers right now.
+    pub fn loading_count(&self) -> usize {
+        self.images.loading_count()
+    }
+
+    /// Did this panel hand out `source` to a worker?
+    pub fn owns(&self, source: &IconSource) -> bool {
+        self.images.owns(source)
+    }
+
+    /// The next icon decode to hand to a worker.
+    pub fn take_pending(&mut self) -> Option<PendingImage> {
+        self.images.take_pending()
+    }
+
+    /// Apply a finished icon decode (main thread: GPU upload only).
+    pub fn apply(
+        &mut self,
+        source: IconSource,
+        result: Result<raven_decode::DecodedImage, String>,
+    ) {
+        self.images
+            .apply(&self.ctx, &mut self.ui_renderer, source, result);
+        self.needs_redraw = true;
     }
 
     pub fn is_visible(&self) -> bool {
@@ -674,7 +717,10 @@ impl AuthPanel {
             (text::width(&action, 13.0, theme.font, Weight::Semibold) + 30.0).min(376.0);
         let top = Column::new()
             .gap(20.0)
-            .child(Icon { side: 88.0 })
+            .child(Icon {
+                side: 88.0,
+                tex: self.icon,
+            })
             .child(
                 // The mockup hugs title→body at 10px while everything
                 // else keeps the 20px rhythm.
@@ -751,7 +797,10 @@ impl AuthPanel {
             );
         let top = Column::new()
             .gap(22.0)
-            .child(Icon { side: 76.0 })
+            .child(Icon {
+                side: 76.0,
+                tex: self.icon,
+            })
             .child(title)
             .child(
                 Text::new(self.req.message.as_str())
@@ -801,7 +850,10 @@ impl AuthPanel {
         let top = Column::new()
             .gap(14.0)
             .align(Align::Center)
-            .child(Icon { side: 88.0 })
+            .child(Icon {
+                side: 88.0,
+                tex: self.icon,
+            })
             .child(
                 Text::new(self.req.message.as_str())
                     .size(15.0)
@@ -875,7 +927,10 @@ impl AuthPanel {
                     .child(
                         Row::new()
                             .gap(16.0)
-                            .child(Icon { side: 72.0 })
+                            .child(Icon {
+                                side: 72.0,
+                                tex: self.icon,
+                            })
                             .child(
                                 Text::new(self.req.message.as_str())
                                     .size(24.0)
@@ -1163,6 +1218,13 @@ impl AuthPanel {
         self.theme = theme.clone();
         let op = self.opacity;
         let card = self.card_rect();
+        // Resolve the themed icon before the tree builds — the layout
+        // `Widget` trait has no store to reach into. Wanting it here also
+        // queues the decode if this is the first frame that shows it.
+        self.icon = self.icon_source().and_then(|key| {
+            self.images.want(&key);
+            self.images.get(&key)
+        });
         if op <= 0.95 {
             // Fading: the card shell only — no context mid-animation.
             self.shell(theme, op).draw(list, theme, card);
@@ -1445,8 +1507,13 @@ impl Widget for HeaderBar {
 /// The card's icon, per preset — drawn from primitives so no icon font
 /// is involved: Material's squircle+badge, Nothing's outlined circle
 /// with the red dot, macOS's gray tile, Rams's paper tile.
+///
+/// When the dialog's own `Icon=` has decoded, it lands on top of that
+/// backdrop; until then (or when polkitd named no icon) the art stands
+/// alone.
 struct Icon {
     side: f32,
+    tex: Option<(raven_gfx::TextureId, f32)>,
 }
 
 impl Widget for Icon {
@@ -1511,6 +1578,13 @@ impl Widget for Icon {
                 );
             }
             _ => {}
+        }
+        // The dialog's own themed icon, when it has decoded.
+        if let Some((tex, aspect)) = self.tex {
+            let inset = s * 0.18;
+            Image::new(tex, aspect)
+                .fit(Fit::Contain)
+                .paint(list, Rect::new(x + inset, y + inset, s - 2.0 * inset, s - 2.0 * inset));
         }
     }
 }

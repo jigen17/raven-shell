@@ -2498,6 +2498,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "fuzzy-matcher",
+ "libc",
  "log",
  "notify",
  "pam-client",
@@ -2541,6 +2542,7 @@ dependencies = [
  "log",
  "raven-config",
  "raven-core",
+ "raven-decode",
  "raven-gfx",
 ]
 

@@ -9,10 +9,12 @@ use std::sync::Arc;
 use raven_core::anim::Tween;
 use raven_core::color::Color;
 use raven_core::geometry::Rect;
-use raven_gfx::{upload_rgba, DrawList, GfxContext, TextureId, UiRenderer};
+use raven_gfx::{DrawList, GfxContext, UiRenderer};
 use raven_providers::WallpaperItem;
 use raven_services::WallpaperService;
-use raven_ui::{text, FieldEvent, Key, TextInput, Theme, Ui};
+use raven_ui::{
+    text, FieldEvent, Fit, IconSource, ImageStore, Key, PendingImage, TextInput, Theme, Ui,
+};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
@@ -97,20 +99,6 @@ impl SliceGeom {
     }
 }
 
-struct Thumb {
-    tex: TextureId,
-    aspect: f32,
-}
-
-/// Thumbnail lifecycle: `Pending` slots are submitted to the decode workers,
-/// `Loading` ones are in flight off-thread, `Ready` ones can be painted.
-enum ThumbSlot {
-    Pending,
-    Loading,
-    Failed,
-    Ready(Thumb),
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Hidden,
@@ -137,10 +125,10 @@ pub struct Picker {
     opacity: f32,
     scale: f32,
     items: Vec<WallpaperItem>,
-    thumbs: Vec<ThumbSlot>,
-    /// Generation counter from the shell: results from a previous picker
-    /// instance (recreated after a compositor close) are dropped.
-    pub gen: u32,
+    /// Decoded card art, keyed by wallpaper path. Decodes run on worker
+    /// threads; `take_pending` hands out work and `apply` receives results,
+    /// so opening never blocks.
+    images: ImageStore,
     current: PathBuf,
     /// Filtered item indices (search), selected position, animated card
     /// x positions and widths (one per `vis` slot).
@@ -201,9 +189,6 @@ impl Picker {
 
         let mut items = service.provider().list();
         items.sort_by_key(|item| item.name.to_lowercase());
-        // Thumbnails decode on worker threads; `take_pending_thumb` hands out
-        // work and `on_thumb` receives results, so opening never blocks.
-        let thumbs = items.iter().map(|_| ThumbSlot::Pending).collect();
 
         Ok(Self {
             layer,
@@ -219,8 +204,7 @@ impl Picker {
             opacity: 0.0,
             scale: 0.94,
             items,
-            thumbs,
-            gen: 0,
+            images: ImageStore::cards(),
             current: service.config().wallpaper.clone(),
             vis: Vec::new(),
             sel: 0,
@@ -251,59 +235,24 @@ impl Picker {
 
     /// How many thumbnail decodes are in flight on workers right now.
     pub fn loading_count(&self) -> usize {
-        self.thumbs
-            .iter()
-            .filter(|s| matches!(s, ThumbSlot::Loading))
-            .count()
+        self.images.loading_count()
     }
 
-    /// Claim the next thumbnail decode: visible cards first (nearest to the
-    /// selection), then everything else by distance from the strip, so the
-    /// cards on screen fill in before the tails. Marks the slot `Loading`
-    /// and returns its index and path for [`crate::jobs::Job::Thumbnail`].
-    pub fn take_pending_thumb(&mut self) -> Option<(usize, PathBuf)> {
-        let anchor = self.vis.get(self.sel).copied().unwrap_or(0);
-        let mut best: Option<((u8, i64), usize)> = None;
-        for (i, slot) in self.thumbs.iter().enumerate() {
-            if !matches!(slot, ThumbSlot::Pending) {
-                continue;
-            }
-            let rank = match self.vis.iter().position(|&v| v == i) {
-                Some(p) => (0, (p as i64 - self.sel as i64).abs()),
-                None => (1, (i as i64 - anchor as i64).abs()),
-            };
-            if best.is_none_or(|(b, _)| rank < b) {
-                best = Some((rank, i));
-            }
-        }
-        let idx = best?.1;
-        self.thumbs[idx] = ThumbSlot::Loading;
-        Some((idx, self.items[idx].path.clone()))
+    /// The next card decode to hand to a worker, least-recently-painted
+    /// first — the store's ordering, seeded by `paint` wanting what's on
+    /// screen, so visible cards fill in before the tails.
+    pub fn take_pending(&mut self) -> Option<PendingImage> {
+        self.images.take_pending()
+    }
+
+    /// Did this picker hand out `source` to a worker?
+    pub fn owns(&self, source: &IconSource) -> bool {
+        self.images.owns(source)
     }
 
     /// Apply a finished thumbnail decode (main thread: GPU upload only).
-    pub fn on_thumb(&mut self, idx: usize, result: Result<raven_decode::DecodedImage, String>) {
-        if idx >= self.thumbs.len() {
-            return;
-        }
-        let slot = match result {
-            Ok(img) => {
-                let aspect = img.aspect();
-                let ctx = Arc::clone(&self.ctx);
-                match upload_rgba(&ctx, &img, "picker thumb") {
-                    Ok((view, _)) => ThumbSlot::Ready(Thumb {
-                        tex: self.ui_renderer.register_texture(&view),
-                        aspect,
-                    }),
-                    Err(e) => {
-                        log::warn!("thumb upload {}: {e}", self.items[idx].path.display());
-                        ThumbSlot::Failed
-                    }
-                }
-            }
-            Err(_) => ThumbSlot::Failed,
-        };
-        self.thumbs[idx] = slot;
+    pub fn apply(&mut self, source: IconSource, result: Result<raven_decode::DecodedImage, String>) {
+        self.images.apply(&self.ctx, &mut self.ui_renderer, source, result);
         self.needs_redraw = true;
     }
 
@@ -650,7 +599,7 @@ impl Picker {
         Action::None
     }
 
-    pub fn paint(&self, list: &mut DrawList, theme: &Theme) {
+    pub fn paint(&mut self, list: &mut DrawList, theme: &Theme) {
         if self.phase == Phase::Hidden || !self.configured {
             return;
         }
@@ -691,10 +640,14 @@ impl Picker {
                     g.p.h * s,
                 );
                 list.fill_rect_shear(card, fade(theme.surface, op), g.p.radius, shear);
-                if let ThumbSlot::Ready(t) = &self.thumbs[item] {
-                    let uv = cover_uv(t.aspect, card.w, card.h);
-                    list.quad_shear(t.tex, card, uv, Color::WHITE.with_alpha(op), shear);
-                }
+                // Wanting the card here is what queues the decode — the
+                // store orders them by how recently each was painted.
+                let key = IconSource::Path(self.items[item].path.clone());
+                self.images.want(&key);
+                self.images
+                    .image(&key, Fit::Cover, fade(Color::WHITE, op))
+                    .shear(shear)
+                    .paint(list, card);
                 if !expanded {
                     let dim = if hovered { 0.15 } else { 0.4 };
                     list.fill_rect_shear(
@@ -768,17 +721,4 @@ impl Picker {
 
 fn fade(c: Color, opacity: f32) -> Color {
     c.with_alpha(c.a * opacity)
-}
-
-/// UV window that fills the destination box by cropping the source
-/// (center-crop, like `background-size: cover`).
-fn cover_uv(aspect: f32, dw: f32, dh: f32) -> [f32; 4] {
-    let da = dw / dh.max(1.0);
-    if da > aspect {
-        let dv = (1.0 - aspect / da) * 0.5;
-        [0.0, dv, 1.0, 1.0 - dv]
-    } else {
-        let du = (1.0 - da / aspect) * 0.5;
-        [du, 0.0, 1.0 - du, 1.0]
-    }
 }

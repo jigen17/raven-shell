@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use raven_decode::DecodedImage;
+use raven_ui::{IconSource, ImageKind};
 
 /// Longest thumbnail side — matches the picker card art.
 pub const THUMB_MAX: u32 = 640;
@@ -24,10 +25,13 @@ pub enum Job {
         mode: Option<u32>,
         origin: Option<[f32; 2]>,
     },
-    Thumbnail {
-        gen: u32,
-        idx: usize,
+    /// Decode pixels for a panel's image store: card art or a theme icon,
+    /// whichever the store asked for. The source is echoed back so the
+    /// right panel's store receives it.
+    Image {
+        source: IconSource,
         path: PathBuf,
+        kind: ImageKind,
     },
     /// Bake the on-disk thumbnail cache at startup; the pixels are dropped,
     /// the cache file is the point — the picker then opens on cache hits.
@@ -41,12 +45,6 @@ pub enum Job {
         key: u64,
         url: String,
     },
-    /// Launcher app icon: PNG/SVG straight from the icon themes.
-    Icon {
-        gen: u32,
-        idx: usize,
-        path: PathBuf,
-    },
 }
 
 /// A finished job, delivered through the wake socket.
@@ -58,20 +56,14 @@ pub enum Done {
         origin: Option<[f32; 2]>,
         result: Result<DecodedImage, String>,
     },
-    Thumbnail {
-        gen: u32,
-        idx: usize,
+    Image {
+        source: IconSource,
         result: Result<DecodedImage, String>,
     },
     /// One bake finished — just releases its budget slot.
     Warmup,
     Art {
         key: u64,
-        result: Result<DecodedImage, String>,
-    },
-    Icon {
-        gen: u32,
-        idx: usize,
         result: Result<DecodedImage, String>,
     },
 }
@@ -133,13 +125,31 @@ impl Workers {
                         result,
                     }
                 }
-                Job::Thumbnail { gen, idx, path } => {
-                    let result =
-                        raven_decode::thumbnail_path(&path, THUMB_MAX).map_err(|e| e.to_string());
-                    if let Err(e) = &result {
-                        log::warn!("thumb {}: {e}", path.display());
+                Job::Image {
+                    source,
+                    path,
+                    kind,
+                } => {
+                    let t = std::time::Instant::now();
+                    let result = match kind {
+                        ImageKind::Card => {
+                            raven_decode::thumbnail_path(&path, THUMB_MAX).map_err(|e| e.to_string())
+                        }
+                        ImageKind::Icon => {
+                            raven_decode::decode_icon(&path, ICON_MAX).map_err(|e| e.to_string())
+                        }
+                    };
+                    match &result {
+                        Ok(img) => log::debug!(
+                            "decoded {kind:?} {} ({}x{}) in {}ms",
+                            path.display(),
+                            img.width,
+                            img.height,
+                            t.elapsed().as_millis()
+                        ),
+                        Err(e) => log::warn!("{kind:?} {}: {e}", path.display()),
                     }
-                    Done::Thumbnail { gen, idx, result }
+                    Done::Image { source, result }
                 }
                 Job::Warmup { path } => {
                     let t = std::time::Instant::now();
@@ -168,13 +178,6 @@ impl Workers {
                         Err(e) => log::debug!("media art {url}: {e}"),
                     }
                     Done::Art { key, result }
-                }
-                Job::Icon { gen, idx, path } => {
-                    let result = raven_decode::decode_icon(&path, ICON_MAX).map_err(|e| e.to_string());
-                    if let Err(e) = &result {
-                        log::debug!("icon {}: {e}", path.display());
-                    }
-                    Done::Icon { gen, idx, result }
                 }
             };
             let _ = done.send(msg);

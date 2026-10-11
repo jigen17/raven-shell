@@ -6,6 +6,7 @@
 //! the client: `raven wall set <path>`, `raven picker toggle`, `raven quit`.
 
 mod auth;
+mod bar;
 mod jobs;
 mod launcher;
 mod lock;
@@ -36,8 +37,10 @@ use raven_services::auth::{spawn as pam_spawn, PamEvent, PamHandle, PamResult};
 use raven_services::dbus::mpris::{self, MprisEvent, PlayerInfo};
 use raven_services::dbus::polkit::{self, AuthRequest, PolkitEvent, PolkitHandle, SessionHooks};
 use raven_services::dbus::power::{self, PowerEvent, PowerState};
-use raven_services::{WallpaperConfig, WallpaperService};
-use raven_ui::{Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui};
+use raven_services::{Clock, SysInfoService, WallpaperConfig, WallpaperService};
+use raven_ui::{
+    Event as UiEvent, Key as UiKey, PointerButton as UiPointerButton, Style, Theme, Ui,
+};
 use raven_wayland::input::{InputEvent, InputState, Key as WKey, PointerButton as WPointerButton};
 use raven_wayland::layer::{LayerManager, LayerOpts};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -72,6 +75,7 @@ use lock::LockScreen;
 use lock::Action as LockAction;
 use auth::{Action as AuthAction, AuthPanel};
 use wallpaper::Wallpaper;
+use bar::Bar;
 
 const USAGE: &str = "\
 raven — the raven desktop shell
@@ -184,6 +188,8 @@ struct Shell {
     pointer: Option<wl_pointer::WlPointer>,
     service: WallpaperService,
     wallpaper: Wallpaper,
+    /// The always-on top bar (clock + system metrics).
+    bar: Option<Bar>,
     theme: Theme,
     ui: Ui,
     input: InputState,
@@ -229,6 +235,10 @@ struct Shell {
     media_pos_anchor: (Instant, i64),
     /// Latest UPower snapshot, same event channel as MPRIS.
     power: PowerState,
+    /// RAM/CPU/disk metrics, sampled from /proc on the tick.
+    sysinfo: SysInfoService,
+    /// Wall clock, formatted fresh about once a second.
+    clock: Clock,
     /// Polkit agent control side: answers/cancels open authentication
     /// prompts (its events arrive on the same channel as MPRIS/UPower).
     polkit: Option<PolkitHandle>,
@@ -250,10 +260,6 @@ struct Shell {
     /// `wall_applied_seq` are applied (rapid `wall set` can finish out of order).
     wall_seq: u64,
     wall_applied_seq: u64,
-    /// Picker instance counter; thumbnail results from older instances drop.
-    picker_gen: u32,
-    /// Launcher instance counter; icon results from older instances drop.
-    launcher_gen: u32,
     /// The app-launcher overlay panel, created on `launcher open`.
     launcher: Option<Launcher>,
     /// `launcher open` received over IPC — created on the next tick.
@@ -462,6 +468,11 @@ fn run() {
     let wallpaper_id = layers.create(&layer_shell, &compositor, &qh, LayerOpts::fullscreen(Layer::Background, "raven-wallpaper"), None);
     let wallpaper_layer = layers.surface(wallpaper_id).cloned().expect("wallpaper layer");
     let wallpaper = Wallpaper::create(wallpaper_layer, wallpaper_id, qh.clone());
+    let bar_id = layers.create(&layer_shell, &compositor, &qh, bar::layer_opts(), None);
+    let bar_layer = layers.surface(bar_id).cloned().expect("bar layer");
+    let bar = Bar::create(&conn, bar_layer, bar_id)
+        .map_err(|e| log::warn!("bar init: {e}"))
+        .ok();
     let mut shell = Shell {
         exit: false,
         conn,
@@ -476,6 +487,7 @@ fn run() {
         pointer: None,
         service,
         wallpaper,
+        bar,
         theme: theme_from(&config),
         ui: Ui::new(),
         input: InputState::new(),
@@ -496,6 +508,8 @@ fn run() {
         media_players: Vec::new(),
         media_pos_anchor: (Instant::now(), 0),
         power: PowerState::default(),
+        sysinfo: SysInfoService::new(),
+        clock: Clock::new(),
         polkit,
         media_art_key: 0,
         media_art: None,
@@ -503,10 +517,8 @@ fn run() {
         media_art_failed: None,
         media_track: 0,
         workers,
-        wall_seq: 0,
-        wall_applied_seq: 0,
-        picker_gen: 0,
-        launcher_gen: 0,
+    wall_seq: 0,
+    wall_applied_seq: 0,
         launcher: None,
         want_launcher: false,
         output_size: (0, 0),
@@ -636,24 +648,30 @@ impl Shell {
                         Err(e) => log::error!("wallpaper decode: {e}"),
                     }
                 }
-                Done::Thumbnail { gen, idx, result } => {
-                    if gen != self.picker_gen {
-                        continue;
-                    }
+                Done::Image { source, result } => {
+                    // Whichever panel handed this source out takes it; the
+                    // rest never see it. A result for a panel that has
+                    // since been torn down finds no owner and drops.
                     if let Some(p) = self.picker.as_mut() {
-                        p.on_thumb(idx, result);
+                        if p.owns(&source) {
+                            p.apply(source, result);
+                            continue;
+                        }
+                    }
+                    if let Some(l) = self.launcher.as_mut() {
+                        if l.owns(&source) {
+                            l.apply(source, result);
+                            continue;
+                        }
+                    }
+                    if let Some(a) = self.auth.as_mut() {
+                        if a.owns(&source) {
+                            a.apply(source, result);
+                        }
                     }
                 }
                 Done::Warmup => {
                     self.warmup_in_flight = self.warmup_in_flight.saturating_sub(1);
-                }
-                Done::Icon { gen, idx, result } => {
-                    if gen != self.launcher_gen {
-                        continue;
-                    }
-                    if let Some(l) = self.launcher.as_mut() {
-                        l.on_icon(idx, result);
-                    }
                 }
                 Done::Art { key, result } => {
                     if Some(key) != self.media_art_loading {
@@ -1483,11 +1501,8 @@ impl Shell {
                 .surface(id)
                 .cloned()
                 .expect("picker layer just created");
-            self.picker_gen += 1;
-            let gen = self.picker_gen;
             match Picker::create(&self.conn, layer, id, &self.service) {
                 Ok(mut p) => {
-                    p.gen = gen;
                     p.apply_theme(&self.theme);
                     self.picker = Some(p);
                 }
@@ -1568,11 +1583,8 @@ impl Shell {
                 .surface(id)
                 .cloned()
                 .expect("launcher layer just created");
-            self.launcher_gen += 1;
-            let gen = self.launcher_gen;
             match Launcher::create(&self.conn, layer, id) {
                 Ok(mut l) => {
-                    l.gen = gen;
                     l.apply_theme(&self.theme);
                     self.launcher = Some(l);
                 }
@@ -1666,6 +1678,12 @@ impl Shell {
         // Wallpaper draws only from frame callbacks (tick just paces them).
         self.wallpaper.tick();
 
+        self.sysinfo.tick(Duration::from_secs_f32(dt));
+        self.clock.tick();
+        if let Some(b) = self.bar.as_mut() {
+            b.tick(dt);
+        }
+
         // Build here, after the IPC route has already replied "ok".
         if self.want_picker {
             self.want_picker = false;
@@ -1688,23 +1706,29 @@ impl Shell {
             self.start_lock();
         }
 
-        // Top up thumbnail decodes on the workers (visible-first, a few in
-        // flight; results land through the wake socket). This runs before the
-        // visibility guard: the startup bake and the post-close backfill both
-        // flow while the picker is hidden. The bake shares the budget but
-        // always yields to the picker's own queue.
-        let mut thumb_jobs: Vec<(usize, PathBuf)> = Vec::new();
+        // Top up decode jobs on the workers (results land through the wake
+        // socket). This runs before the visibility guard, so the startup
+        // bake flows while the picker is hidden.
+        //
+        // The bake and the picker used to share one pool of 4, so a bake in
+        // flight starved an open picker — every card waited behind a cache
+        // write nobody was looking at. Separate budgets: the picker always
+        // gets its own slots, and the bake only fills what's left.
+        const PICKER_BUDGET: usize = 6;
+        const WARMUP_BUDGET: usize = 2;
+        const LAUNCHER_BUDGET: usize = 4;
+
+        let mut card_jobs = Vec::new();
         let mut warmup_jobs: Vec<PathBuf> = Vec::new();
-        let mut remaining = 4usize.saturating_sub(self.warmup_in_flight);
         if let Some(p) = self.picker.as_mut() {
-            while self.warmup_in_flight + p.loading_count() < 4 {
-                match p.take_pending_thumb() {
-                    Some(t) => thumb_jobs.push(t),
+            while p.loading_count() < PICKER_BUDGET {
+                match p.take_pending() {
+                    Some(job) => card_jobs.push(job),
                     None => break,
                 }
             }
-            remaining = 4usize.saturating_sub(self.warmup_in_flight + p.loading_count());
         }
+        let remaining = WARMUP_BUDGET.saturating_sub(self.warmup_in_flight);
         while warmup_jobs.len() < remaining {
             match self.warmup.pop_front() {
                 Some(path) => warmup_jobs.push(path),
@@ -1712,21 +1736,44 @@ impl Shell {
             }
         }
         self.warmup_in_flight += warmup_jobs.len();
-        let gen = self.picker_gen;
-        for (idx, path) in thumb_jobs {
-            self.workers.submit(Job::Thumbnail { gen, idx, path });
+        for job in card_jobs {
+            self.workers.submit(Job::Image {
+                source: job.source,
+                path: job.path,
+                kind: job.kind,
+            });
         }
         for path in warmup_jobs {
             self.workers.submit(Job::Warmup { path });
         }
 
-        // Launcher icon jobs (budget 4, shared with picker thumbs).
+        // Launcher icon decodes — a third, independent budget.
         if let Some(l) = self.launcher.as_mut() {
-            let lgen = self.launcher_gen;
-            while l.loading_count() < 4 {
-                match l.take_pending_icon() {
-                    Some((idx, path)) => {
-                        self.workers.submit(Job::Icon { gen: lgen, idx, path });
+            while l.loading_count() < LAUNCHER_BUDGET {
+                match l.take_pending() {
+                    Some(job) => {
+                        self.workers.submit(Job::Image {
+                            source: job.source,
+                            path: job.path,
+                            kind: job.kind,
+                        });
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        // The polkit dialog shows at most one icon, so it needs no budget
+        // of its own — just keep its single decode moving.
+        if let Some(a) = self.auth.as_mut() {
+            while a.loading_count() < 1 {
+                match a.take_pending() {
+                    Some(job) => {
+                        self.workers.submit(Job::Image {
+                            source: job.source,
+                            path: job.path,
+                            kind: job.kind,
+                        });
                     }
                     None => break,
                 }
@@ -1888,6 +1935,14 @@ m.configure((w, h), true);
                 let surface = a.layer.wl_surface().clone();
                 a.layer.wl_surface().frame(&self.qh, surface);
                 a.layer.commit();
+            }
+        }
+        if let Some(b) = self.bar.as_mut() {
+            if b.needs_redraw && b.configured && !b.frame_pending {
+                b.frame_pending = true;
+                let surface = b.layer.wl_surface().clone();
+                b.layer.wl_surface().frame(&self.qh, surface);
+                b.layer.commit();
             }
         }
         // The lock draws only from frame callbacks, same as the panels.
@@ -2127,6 +2182,37 @@ a.configure((w, h), true);
                     }
                 }
             }
+        } else if self
+            .bar
+            .as_ref()
+            .is_some_and(|b| b.layer.wl_surface() == surface)
+        {
+            if let Some(b) = self.bar.as_mut() {
+                b.on_frame();
+                if b.needs_redraw && b.configured {
+                    let mut list = DrawList::default();
+                    b.paint(
+                        &mut list,
+                        &self.theme,
+                        self.clock.state(),
+                        self.sysinfo.state(),
+                        &self.power,
+                    );
+                    match b.draw(&list.cmds) {
+                        Ok(()) => b.needs_redraw = false,
+                        Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                            let (w, h) = b.size;
+                            log::warn!("bar surface lost/outdated at {w}x{h}");
+                            b.configure((w, h), true);
+                        }
+                        Err(wgpu::SurfaceError::OutOfMemory) => {
+                            log::error!("gpu out of memory, exiting");
+                            self.exit = true;
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {}
+                    }
+                }
+            }
         }
     }
 
@@ -2262,6 +2348,10 @@ impl LayerShellHandler for Shell {
                 l.configure(size, true);
             }
             self.bootstrap_launcher();
+        } else if self.bar.as_ref().is_some_and(|b| b.layer_id == id) {
+            if let Some(b) = self.bar.as_mut() {
+                b.configure(size, false);
+            }
         }
     }
 }

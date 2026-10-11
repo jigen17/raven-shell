@@ -14,4 +14,6 @@ pub mod auth;
 pub mod dbus;
 pub mod desktopentry;
 pub mod local;
-pub use local::{ResolvedAnimation, WallpaperConfig, WallpaperService};
+pub use local::{
+    Clock, ClockState, ResolvedAnimation, SysInfo, SysInfoService, WallpaperConfig, WallpaperService,
+};

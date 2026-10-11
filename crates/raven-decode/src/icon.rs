@@ -11,7 +11,18 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
+
+/// Built once per process and shared by every panel. The index is a few
+/// hundred thousand `PathBuf`s — building it once per panel that wants
+/// icons would triple the launcher's startup cost for no gain.
+static GLOBAL: OnceLock<IconIndex> = OnceLock::new();
+
+/// The process-wide icon index, built on first use.
+pub fn global_index() -> &'static IconIndex {
+    GLOBAL.get_or_init(IconIndex::build)
+}
 
 #[derive(Default)]
 pub struct IconIndex {
@@ -57,6 +68,12 @@ impl IconIndex {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// How many distinct icon names the index holds — for startup timing
+    /// logs and for knowing the index actually found something.
+    pub fn len(&self) -> usize {
+        self.map.len()
     }
 
     fn walk(&mut self, root: &Path, dir: &Path, depth: usize) {

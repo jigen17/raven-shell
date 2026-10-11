@@ -13,7 +13,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 pub mod icon;
 pub mod ops;
-pub use icon::IconIndex;
+pub use icon::{global_index, IconIndex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {

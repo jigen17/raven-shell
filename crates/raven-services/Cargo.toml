@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 dirs = { workspace = true }
 rand = { workspace = true }
 chrono = { workspace = true }
+libc = "0.2.190"
 thiserror = { workspace = true }
 zbus = { workspace  =  true  }
 futures-util = { workspace  =  true }

@@ -4,18 +4,18 @@
 //! through, SVG rasterized); entries without a resolvable icon get a
 //! deterministic letter tile instead.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use raven_core::anim::Tween;
 use raven_core::color::Color;
 use raven_core::geometry::Rect;
-use raven_gfx::{upload_rgba, DrawList, GfxContext, TextureId, UiRenderer};
+use raven_gfx::{DrawList, GfxContext, UiRenderer};
 use raven_core::error::LaunchError;
-use raven_decode::IconIndex;
 use raven_services::desktopentry::{scan_applications, DesktopEntries, DesktopEntry};
-use raven_ui::{text, FieldEvent, Key, Style, TextInput, Theme, Ui};
+use raven_ui::{
+    text, FieldEvent, Fit, Icon, IconSource, ImageStore, Key, PendingImage, Style, TextInput, Theme,
+    Ui,
+};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
@@ -35,15 +35,6 @@ pub enum Action {
     None,
     Close,
     Launch(usize),
-}
-
-/// Icon lifecycle per entry id, kept across rescans so reopening the
-/// launcher never re-decodes what it already has.
-enum IconSlot {
-    Pending,
-    Loading,
-    Ready { tex: TextureId, aspect: f32 },
-    Letter,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,13 +68,12 @@ pub struct Launcher {
     phase: Phase,
     tween: Tween,
     opacity: f32,
-    /// Icon results from a previous instance (recreated after a compositor
-    /// close) are dropped.
-    pub gen: u32,
     apps: DesktopEntries,
-    icons: IconIndex,
+    /// Decoded app icons, keyed by theme name — entries sharing an `Icon=`
+    /// name share one texture. Kept across rescans, so reopening the
+    /// launcher never re-decodes what it already has.
+    images: ImageStore,
     desktops: Vec<String>,
-    slots: HashMap<String, IconSlot>,
     /// Filtered entry indices, selection, and animated scroll offset.
     vis: Vec<usize>,
     sel: usize,
@@ -144,11 +134,9 @@ impl Launcher {
             phase: Phase::Hidden,
             tween: Tween::new(0.0, 1.0, 0.16),
             opacity: 0.0,
-            gen: 0,
             apps: DesktopEntries::new(Vec::new(), &[]),
-            icons: IconIndex::default(),
+            images: ImageStore::icons(),
             desktops: current_desktops(),
-            slots: HashMap::new(),
             vis: Vec::new(),
             sel: 0,
             scroll: 0.0,
@@ -177,69 +165,28 @@ impl Launcher {
 
     /// Icon decodes in flight on workers right now.
     pub fn loading_count(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|s| matches!(s, IconSlot::Loading))
-            .count()
+        self.images.loading_count()
     }
 
-    /// Claim the next icon decode among the visible entries: marks the
-    /// slot `Loading` and returns its entry index and path for
-    /// [`crate::jobs::Job::Icon`].
-    pub fn take_pending_icon(&mut self) -> Option<(usize, PathBuf)> {
-        for &i in &self.vis {
-            let Some(entry) = self.apps.all().get(i) else {
-                continue;
-            };
-            if !matches!(self.slots.get(&entry.id), Some(IconSlot::Pending)) {
-                continue;
-            }
-            let path = entry
-                .icon
-                .as_deref()
-                .and_then(|name| self.icons.get(name));
-            let Some(path) = path else {
-                // the index lost the name since resolve: fall back to a tile
-                self.slots.insert(entry.id.clone(), IconSlot::Letter);
-                continue;
-            };
-            self.slots.insert(entry.id.clone(), IconSlot::Loading);
-            return Some((i, path));
-        }
-        None
+    /// The next icon decode to hand to a worker, least-recently-painted
+    /// first — the store orders them by what `paint` asked for last.
+    pub fn take_pending(&mut self) -> Option<PendingImage> {
+        self.images.take_pending()
+    }
+
+    /// Did this launcher hand out `source` to a worker?
+    pub fn owns(&self, source: &IconSource) -> bool {
+        self.images.owns(source)
     }
 
     /// Apply a finished icon decode (main thread: GPU upload only).
-    pub fn on_icon(
+    pub fn apply(
         &mut self,
-        idx: usize,
+        source: IconSource,
         result: Result<raven_decode::DecodedImage, String>,
     ) {
-        let Some(entry) = self.apps.all().get(idx) else {
-            return;
-        };
-        let id = entry.id.clone();
-        let slot = match result {
-            Ok(img) => {
-                let aspect = img.aspect();
-                let ctx = Arc::clone(&self.ctx);
-                match upload_rgba(&ctx, &img, "launcher icon") {
-                    Ok((view, _)) => IconSlot::Ready {
-                        tex: self.ui_renderer.register_texture(&view),
-                        aspect,
-                    },
-                    Err(e) => {
-                        log::warn!("icon upload {}: {e}", entry.name);
-                        IconSlot::Letter
-                    }
-                }
-            }
-            Err(e) => {
-                log::debug!("icon {}: {e}", entry.name);
-                IconSlot::Letter
-            }
-        };
-        self.slots.insert(id, slot);
+        self.images
+            .apply(&self.ctx, &mut self.ui_renderer, source, result);
         self.needs_redraw = true;
     }
 
@@ -248,10 +195,9 @@ impl Launcher {
     /// built on first open only — it's expensive and doesn't change.
     pub fn open(&mut self, ui: &mut Ui) {
         log::info!("launcher open");
-        if self.icons.is_empty() {
-            let t = std::time::Instant::now();
-            self.icons = IconIndex::build();
-            log::info!("launcher icon index built in {:?}", t.elapsed());
+        let index = raven_decode::global_index();
+        if index.is_empty() {
+            log::warn!("launcher icon index is empty — no icon themes found?");
         }
         let entries = scan_applications();
         self.apps = DesktopEntries::new(entries, &self.desktops);
@@ -260,7 +206,6 @@ impl Launcher {
         self.query.clear();
         self.scroll = 0.0;
         self.scroll_target = 0.0;
-        self.resolve_missing_slots();
         self.rebuild_vis();
         text::prewarm(
             &mut self.ui_renderer,
@@ -272,27 +217,6 @@ impl Launcher {
         self.phase = Phase::Opening;
         self.tween = Tween::new(0.0, 1.0, 0.16);
         self.needs_redraw = true;
-    }
-
-    /// Seed a slot state for every entry that has none: `Letter` when there
-    /// is no `Icon=` or the index doesn't know the name, `Pending` when a
-    /// decode should be queued.
-    fn resolve_missing_slots(&mut self) {
-        for entry in self.apps.all() {
-            if self.slots.contains_key(&entry.id) {
-                continue;
-            }
-            let known = entry
-                .icon
-                .as_deref()
-                .is_some_and(|name| self.icons.get(name).is_some());
-            let slot = if known {
-                IconSlot::Pending
-            } else {
-                IconSlot::Letter
-            };
-            self.slots.insert(entry.id.clone(), slot);
-        }
     }
 
     /// Adopt the shell's theme: the font size drives the field and labels;
@@ -603,7 +527,7 @@ impl Launcher {
             .execute()
     }
 
-    pub fn paint(&self, list: &mut DrawList, theme: &Theme) {
+    pub fn paint(&mut self, list: &mut DrawList, theme: &Theme) {
         if self.phase == Phase::Hidden || !self.configured {
             return;
         }
@@ -636,10 +560,15 @@ impl Launcher {
             if cell.y + cell.h < g.grid.y || cell.y > g.grid.y + g.grid.h {
                 continue;
             }
+            // `self.apps` and `self.images` are disjoint, so the entry
+            // borrow and the store's `&mut` coexist through this call.
             let entry = &self.apps.all()[self.vis[i]];
-            let hovered = self.hover == Some(i);
-            let selected = self.sel == i;
-            self.paint_cell(list, theme, &cell, entry, hovered, selected, op);
+            let cell_ctx = CellCtx {
+                entry,
+                hovered: self.hover == Some(i),
+                selected: self.sel == i,
+            };
+            paint_cell(list, theme, &mut self.images, self.font, &cell, &cell_ctx, op);
         }
         list.set_scissor(None);
     }
@@ -722,327 +651,6 @@ impl Launcher {
         }
     }
 
-    /// One grid cell: background, icon tile, label — per style.
-    fn paint_cell(
-        &self,
-        list: &mut DrawList,
-        theme: &Theme,
-        cell: &Rect,
-        entry: &DesktopEntry,
-        hovered: bool,
-        selected: bool,
-        op: f32,
-    ) {
-        // Cell background + selection border.
-        match theme.style {
-            Style::Nothing => {
-                // Transparent cells; selected gets a white outline.
-                if selected {
-                    list.stroke_rect(*cell, fade(Color::WHITE, op), 18.0, 1.5);
-                } else if hovered {
-                    list.fill_rect(
-                        *cell,
-                        fade(Color::new(1.0, 1.0, 1.0, 0.06), op),
-                        18.0,
-                    );
-                }
-            }
-            Style::Rams => {
-                // Paper tiles: subtle fill, hairline border when selected.
-                let bg = if selected {
-                    theme.surface_active
-                } else if hovered {
-                    theme.surface_hover
-                } else {
-                    theme.surface
-                };
-                list.fill_rect(*cell, fade(bg, op), 3.0);
-                if selected {
-                    list.stroke_rect(*cell, fade(theme.accent, op), 3.0, 1.5);
-                }
-            }
-            Style::MacOs => {
-                // Translucent hover/selection on glass.
-                let bg = if selected {
-                    theme.accent.with_alpha(0.20)
-                } else if hovered {
-                    theme.surface_hover
-                } else {
-                    Color::TRANSPARENT
-                };
-                if bg.a > 0.0 {
-                    list.fill_rect(*cell, fade(bg, op), 16.0);
-                }
-                if selected {
-                    list.stroke_rect(*cell, fade(theme.accent, op), 16.0, 1.5);
-                }
-            }
-            _ => {
-                // Material / OneUI — soft filled cells.
-                let bg = if selected {
-                    theme.accent.with_alpha(0.16)
-                } else if hovered {
-                    theme.surface_hover
-                } else {
-                    Color::TRANSPARENT
-                };
-                if bg.a > 0.0 {
-                    list.fill_rect(*cell, fade(bg, op), theme.radius_small);
-                }
-                if selected {
-                    list.stroke_rect(*cell, fade(theme.accent, op), theme.radius_small, 1.5);
-                }
-            }
-        }
-
-        // Icon tile.
-        self.paint_icon_tile(list, theme, cell, entry, op);
-
-        // Label.
-        self.paint_label(list, theme, cell, entry, selected, op);
-    }
-
-    /// Icon tile shape and letter-tile color — per style.
-    fn paint_icon_tile(
-        &self,
-        list: &mut DrawList,
-        theme: &Theme,
-        cell: &Rect,
-        entry: &DesktopEntry,
-        op: f32,
-    ) {
-        let tile = Rect::new(
-            cell.x + (CELL_W - ICON) * 0.5,
-            cell.y + 12.0,
-            ICON,
-            ICON,
-        );
-
-        match self.slots.get(&entry.id) {
-            Some(IconSlot::Ready { tex, aspect }) => {
-                // Real icon — draw with style-specific tile treatment behind it.
-                match theme.style {
-                    Style::Nothing => {
-                        // Outlined circle behind the icon.
-                        list.fill_rect(
-                            Rect::new(tile.x + 2.0, tile.y + 2.0, ICON - 4.0, ICON - 4.0),
-                            fade(Color::from_hex(0x0e0e0e), op),
-                            (ICON - 4.0) * 0.5,
-                        );
-                        list.stroke_rect(
-                            Rect::new(tile.x + 2.0, tile.y + 2.0, ICON - 4.0, ICON - 4.0),
-                            fade(Color::WHITE, op),
-                            (ICON - 4.0) * 0.5,
-                            1.5,
-                        );
-                    }
-                    Style::Rams => {
-                        // Paper tile with hairline.
-                        list.fill_rect(
-                            Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0),
-                            fade(Color::from_hex(0xf7f5f0), op),
-                            3.0,
-                        );
-                        list.stroke_rect(
-                            Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0),
-                            fade(theme.border, op),
-                            3.0,
-                            1.0,
-                        );
-                    }
-                    _ => {}
-                }
-                let dst = contain(*aspect, tile);
-                list.quad(*tex, dst, [0.0, 0.0, 1.0, 1.0], Color::WHITE.with_alpha(op));
-                // Nothing's red signal dot.
-                if theme.style == Style::Nothing {
-                    list.fill_rect(
-                        Rect::new(tile.x + ICON - 14.0, tile.y + 2.0, 12.0, 12.0),
-                        fade(Color::from_hex(0xd71921), op),
-                        6.0,
-                    );
-                }
-            }
-            _ => {
-                // Letter tile — per-style treatment.
-                let letter: String = entry
-                    .name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().collect())
-                    .unwrap_or_default();
-                let px = 26.0;
-                match theme.style {
-                    Style::Material => {
-                        // Organic blob background (M3 Expressive squircle).
-                        let blob = Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0);
-                        list.fill_rect(
-                            blob,
-                            fade(Color::from_hex(0xd0bcff), op),
-                            (ICON - 8.0) * 0.45,
-                        );
-                        let lw = text::width(&letter, px, self.font, text::Weight::Semibold);
-                        text::draw(
-                            list,
-                            &letter,
-                            tile.x + (ICON - lw) * 0.5,
-                            tile.y + (ICON - px) * 0.5 + px * 0.08,
-                            px,
-                            fade(Color::from_hex(0x381e72), op),
-                            self.font,
-                            text::Weight::Semibold,
-                        );
-                    }
-                    Style::Nothing => {
-                        // Outlined circle, white letter, red dot.
-                        let circle = Rect::new(tile.x + 2.0, tile.y + 2.0, ICON - 4.0, ICON - 4.0);
-                        list.fill_rect(
-                            Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0),
-                            fade(Color::from_hex(0x0e0e0e), op),
-                            (ICON - 8.0) * 0.5,
-                        );
-                        list.stroke_rect(circle, fade(Color::WHITE, op), (ICON - 4.0) * 0.5, 1.5);
-                        list.fill_rect(
-                            Rect::new(tile.x + ICON - 14.0, tile.y + 2.0, 12.0, 12.0),
-                            fade(Color::from_hex(0xd71921), op),
-                            6.0,
-                        );
-                        let lw = text::width(&letter, px, self.font, text::Weight::Semibold);
-                        text::draw(
-                            list,
-                            &letter,
-                            tile.x + (ICON - lw) * 0.5,
-                            tile.y + (ICON - px) * 0.5 + px * 0.08,
-                            px,
-                            fade(Color::WHITE, op),
-                            self.font,
-                            text::Weight::Semibold,
-                        );
-                    }
-                    Style::MacOs => {
-                        // Rounded gray tile (SF Symbols style).
-                        let tile_bg = Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0);
-                        list.fill_rect(
-                            tile_bg,
-                            fade(Color::from_hex(0x6e6e73), op),
-                            (ICON - 8.0) * 0.22,
-                        );
-                        let lw = text::width(&letter, px, self.font, text::Weight::Semibold);
-                        text::draw(
-                            list,
-                            &letter,
-                            tile.x + (ICON - lw) * 0.5,
-                            tile.y + (ICON - px) * 0.5 + px * 0.08,
-                            px,
-                            fade(Color::WHITE, op),
-                            self.font,
-                            text::Weight::Semibold,
-                        );
-                    }
-                    Style::Rams => {
-                        // Paper tile with Braun orange dot.
-                        let tile_bg = Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0);
-                        list.fill_rect(
-                            tile_bg,
-                            fade(Color::from_hex(0xf7f5f0), op),
-                            3.0,
-                        );
-                        list.stroke_rect(
-                            tile_bg,
-                            fade(theme.border, op),
-                            3.0,
-                            1.0,
-                        );
-                        list.fill_rect(
-                            Rect::new(tile.x + ICON - 16.0, tile.y + 4.0, 8.0, 8.0),
-                            fade(theme.accent, op),
-                            4.0,
-                        );
-                        let lw = text::width(&letter, px, self.font, text::Weight::Semibold);
-                        text::draw(
-                            list,
-                            &letter,
-                            tile.x + (ICON - lw) * 0.5,
-                            tile.y + (ICON - px) * 0.5 + px * 0.08,
-                            px,
-                            fade(theme.text, op),
-                            self.font,
-                            text::Weight::Semibold,
-                        );
-                    }
-                    _ => {
-                        // Default: deterministic color tile.
-                        let c = tile_color(&entry.id);
-                        list.fill_rect(tile, fade(c, op), theme.radius_small);
-                        let lw = text::width(&letter, px, self.font, text::Weight::Semibold);
-                        text::draw(
-                            list,
-                            &letter,
-                            tile.x + (ICON - lw) * 0.5,
-                            tile.y + (ICON - px) * 0.5 + px * 0.08,
-                            px,
-                            fade(Color::WHITE, op),
-                            self.font,
-                            text::Weight::Semibold,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Label under the icon — per style.
-    fn paint_label(
-        &self,
-        list: &mut DrawList,
-        theme: &Theme,
-        cell: &Rect,
-        entry: &DesktopEntry,
-        selected: bool,
-        op: f32,
-    ) {
-        let label_px = theme.font_size_small;
-        let weight = match theme.style {
-            Style::Nothing => text::Weight::Bold,
-            Style::Rams => text::Weight::Bold,
-            _ => text::Weight::Regular,
-        };
-        let name = if theme.style == Style::Nothing {
-            // Nothing uppercases everything.
-            theme.caps(&entry.name).into_owned()
-        } else {
-            entry.name.clone()
-        };
-        let label = text::ellipsize(&name, label_px, CELL_W - 8.0, self.font, weight);
-        let lw = text::width(&label, label_px, self.font, weight);
-        let color = match theme.style {
-            Style::Nothing => {
-                if selected {
-                    theme.text
-                } else {
-                    theme.text_dim
-                }
-            }
-            _ => {
-                if selected {
-                    theme.text
-                } else {
-                    theme.text_dim
-                }
-            }
-        };
-        text::draw(
-            list,
-            &label,
-            cell.x + (CELL_W - lw) * 0.5,
-            cell.y + 12.0 + ICON + 8.0,
-            label_px,
-            fade(color, op),
-            self.font,
-            weight,
-        );
-    }
-
     /// Present one frame; returns false if the surface was lost (caller reconfigures).
     pub fn draw(&mut self, cmds: &[raven_gfx::DrawCmd]) -> Result<(), wgpu::SurfaceError> {
         text::flush(&mut self.ui_renderer);
@@ -1071,6 +679,257 @@ impl Launcher {
     }
 }
 
+/// What one grid cell needs to know beyond its rect: the entry behind it
+/// and its interaction state.
+#[derive(Clone, Copy)]
+struct CellCtx<'a> {
+    entry: &'a DesktopEntry,
+    hovered: bool,
+    selected: bool,
+}
+
+/// One grid cell: background, icon tile, label — per style. A free function
+/// so the caller can borrow `apps` and `&mut images` at once.
+fn paint_cell(
+    list: &mut DrawList,
+    theme: &Theme,
+    store: &mut ImageStore,
+    font: &str,
+    cell: &Rect,
+    ctx: &CellCtx<'_>,
+    op: f32,
+) {
+    let CellCtx {
+        entry,
+        hovered,
+        selected,
+    } = *ctx;
+    // Cell background + selection border.
+    match theme.style {
+        Style::Nothing => {
+            // Transparent cells; selected gets a white outline.
+            if selected {
+                list.stroke_rect(*cell, fade(Color::WHITE, op), 18.0, 1.5);
+            } else if hovered {
+                list.fill_rect(*cell, fade(Color::new(1.0, 1.0, 1.0, 0.06), op), 18.0);
+            }
+        }
+        Style::Rams => {
+            // Paper tiles: subtle fill, hairline border when selected.
+            let bg = if selected {
+                theme.surface_active
+            } else if hovered {
+                theme.surface_hover
+            } else {
+                theme.surface
+            };
+            list.fill_rect(*cell, fade(bg, op), 3.0);
+            if selected {
+                list.stroke_rect(*cell, fade(theme.accent, op), 3.0, 1.5);
+            }
+        }
+        Style::MacOs => {
+            // Translucent hover/selection on glass.
+            let bg = if selected {
+                theme.accent.with_alpha(0.20)
+            } else if hovered {
+                theme.surface_hover
+            } else {
+                Color::TRANSPARENT
+            };
+            if bg.a > 0.0 {
+                list.fill_rect(*cell, fade(bg, op), 16.0);
+            }
+            if selected {
+                list.stroke_rect(*cell, fade(theme.accent, op), 16.0, 1.5);
+            }
+        }
+        _ => {
+            // Material / OneUI — soft filled cells.
+            let bg = if selected {
+                theme.accent.with_alpha(0.16)
+            } else if hovered {
+                theme.surface_hover
+            } else {
+                Color::TRANSPARENT
+            };
+            if bg.a > 0.0 {
+                list.fill_rect(*cell, fade(bg, op), theme.radius_small);
+            }
+            if selected {
+                list.stroke_rect(*cell, fade(theme.accent, op), theme.radius_small, 1.5);
+            }
+        }
+    }
+
+    paint_icon_tile(list, theme, store, font, cell, entry, op);
+    label_paint(list, theme, font, cell, entry, selected, op);
+}
+
+/// Icon tile: style-specific backdrop when the icon is decoded, a letter
+/// tile when it isn't (still missing, still decoding, or no `Icon=`).
+fn paint_icon_tile(
+    list: &mut DrawList,
+    theme: &Theme,
+    store: &mut ImageStore,
+    font: &str,
+    cell: &Rect,
+    entry: &DesktopEntry,
+    op: f32,
+) {
+    let tile = Rect::new(cell.x + (CELL_W - ICON) * 0.5, cell.y + 12.0, ICON, ICON);
+    let key = entry
+        .icon
+        .as_deref()
+        .map(|name| IconSource::Name(name.to_string()));
+    if let Some(key) = &key {
+        // Wanting the icon here is what queues its decode.
+        store.want(key);
+    }
+    let ready = key.as_ref().and_then(|k| store.get(k));
+
+    let Some((_, _)) = ready else {
+        paint_letter_tile(list, theme, font, &tile, entry, op);
+        return;
+    };
+
+    // Real icon — style-specific tile treatment behind it.
+    match theme.style {
+        Style::Nothing => {
+            // Outlined circle behind the icon.
+            let inner = Rect::new(tile.x + 2.0, tile.y + 2.0, ICON - 4.0, ICON - 4.0);
+            list.fill_rect(inner, fade(Color::from_hex(0x0e0e0e), op), (ICON - 4.0) * 0.5);
+            list.stroke_rect(inner, fade(Color::WHITE, op), (ICON - 4.0) * 0.5, 1.5);
+        }
+        Style::Rams => {
+            // Paper tile with hairline.
+            let inner = Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0);
+            list.fill_rect(inner, fade(Color::from_hex(0xf7f5f0), op), 3.0);
+            list.stroke_rect(inner, fade(theme.border, op), 3.0, 1.0);
+        }
+        _ => {}
+    }
+    Icon::new()
+        .name(entry.icon.as_deref().unwrap_or_default())
+        .fit(Fit::Contain)
+        .tint(Color::WHITE.with_alpha(op))
+        .paint(list, store, tile);
+    // Nothing's red signal dot.
+    if theme.style == Style::Nothing {
+        list.fill_rect(
+            Rect::new(tile.x + ICON - 14.0, tile.y + 2.0, 12.0, 12.0),
+            fade(Color::from_hex(0xd71921), op),
+            6.0,
+        );
+    }
+}
+
+/// Letter tile for an entry with no decoded icon — per-style treatment.
+fn paint_letter_tile(
+    list: &mut DrawList,
+    theme: &Theme,
+    font: &str,
+    tile: &Rect,
+    entry: &DesktopEntry,
+    op: f32,
+) {
+    let letter: String = entry
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    let px = 26.0;
+    let lw = text::width(&letter, px, font, text::Weight::Semibold);
+    let lx = tile.x + (ICON - lw) * 0.5;
+    let ly = tile.y + (ICON - px) * 0.5 + px * 0.08;
+    let inner = Rect::new(tile.x + 4.0, tile.y + 4.0, ICON - 8.0, ICON - 8.0);
+
+    let fg = match theme.style {
+        Style::Material => {
+            // Organic blob background (M3 Expressive squircle).
+            list.fill_rect(inner, fade(Color::from_hex(0xd0bcff), op), (ICON - 8.0) * 0.45);
+            Color::from_hex(0x381e72)
+        }
+        Style::Nothing => {
+            // Outlined circle, white letter, red dot.
+            let circle = Rect::new(tile.x + 2.0, tile.y + 2.0, ICON - 4.0, ICON - 4.0);
+            list.fill_rect(inner, fade(Color::from_hex(0x0e0e0e), op), (ICON - 8.0) * 0.5);
+            list.stroke_rect(circle, fade(Color::WHITE, op), (ICON - 4.0) * 0.5, 1.5);
+            list.fill_rect(
+                Rect::new(tile.x + ICON - 14.0, tile.y + 2.0, 12.0, 12.0),
+                fade(Color::from_hex(0xd71921), op),
+                6.0,
+            );
+            Color::WHITE
+        }
+        Style::MacOs => {
+            // Rounded gray tile (SF Symbols style).
+            list.fill_rect(inner, fade(Color::from_hex(0x6e6e73), op), (ICON - 8.0) * 0.22);
+            Color::WHITE
+        }
+        Style::Rams => {
+            // Paper tile with Braun orange dot.
+            list.fill_rect(inner, fade(Color::from_hex(0xf7f5f0), op), 3.0);
+            list.stroke_rect(inner, fade(theme.border, op), 3.0, 1.0);
+            list.fill_rect(
+                Rect::new(tile.x + ICON - 16.0, tile.y + 4.0, 8.0, 8.0),
+                fade(theme.accent, op),
+                4.0,
+            );
+            theme.text
+        }
+        _ => {
+            // Default: deterministic color tile.
+            let c = tile_color(&entry.id);
+            list.fill_rect(*tile, fade(c, op), theme.radius_small);
+            Color::WHITE
+        }
+    };
+    text::draw(list, &letter, lx, ly, px, fade(fg, op), font, text::Weight::Semibold);
+}
+
+/// Label under the icon — per style.
+fn label_paint(
+    list: &mut DrawList,
+    theme: &Theme,
+    font: &str,
+    cell: &Rect,
+    entry: &DesktopEntry,
+    selected: bool,
+    op: f32,
+) {
+    let label_px = theme.font_size_small;
+    let weight = match theme.style {
+        Style::Nothing => text::Weight::Bold,
+        Style::Rams => text::Weight::Bold,
+        _ => text::Weight::Regular,
+    };
+    let name = if theme.style == Style::Nothing {
+        // Nothing uppercases everything.
+        theme.caps(&entry.name).into_owned()
+    } else {
+        entry.name.clone()
+    };
+    let label = text::ellipsize(&name, label_px, CELL_W - 8.0, font, weight);
+    let lw = text::width(&label, label_px, font, weight);
+    let color = if selected {
+        theme.text
+    } else {
+        theme.text_dim
+    };
+    text::draw(
+        list,
+        &label,
+        cell.x + (CELL_W - lw) * 0.5,
+        cell.y + 12.0 + ICON + 8.0,
+        label_px,
+        fade(color, op),
+        font,
+        weight,
+    );
+}
+
 /// `$XDG_CURRENT_DESKTOP` split on `:` — the OnlyShowIn/NotShowIn filter.
 fn current_desktops() -> Vec<String> {
     std::env::var("XDG_CURRENT_DESKTOP")
@@ -1083,18 +942,6 @@ fn current_desktops() -> Vec<String> {
 
 fn fade(c: Color, opacity: f32) -> Color {
     c.with_alpha(c.a * opacity)
-}
-
-/// Down-scale `aspect` into `r` preserving proportions (letterbox box).
-fn contain(aspect: f32, r: Rect) -> Rect {
-    let ra = r.w / r.h.max(1.0);
-    if aspect > ra {
-        let h = r.w / aspect.max(0.001);
-        Rect::new(r.x, r.y + (r.h - h) * 0.5, r.w, h)
-    } else {
-        let w = r.h * aspect;
-        Rect::new(r.x + (r.w - w) * 0.5, r.y, w, r.h)
-    }
 }
 
 /// Deterministic per-id tile color for iconless entries.
